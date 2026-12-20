@@ -175,7 +175,13 @@ pub fn send_paste() -> Result<(), String> {
         let mut guards = Vec::with_capacity(events.len());
         let mut created = Vec::with_capacity(events.len());
 
-        for PasteEvent { key, down, flags, flags_changed } in events {
+        for PasteEvent {
+            key,
+            down,
+            flags,
+            flags_changed,
+        } in events
+        {
             let event = CGEventCreateKeyboardEvent(source, key, down);
             if event.is_null() {
                 return Err(format!(
@@ -202,71 +208,6 @@ pub fn send_paste() -> Result<(), String> {
         drop(guards);
         Ok(())
     }
-}
-
-#[cfg(target_os = "windows")]
-mod win {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-        VIRTUAL_KEY,
-    };
-
-    pub fn make_key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
-        let flags = if up {
-            KEYEVENTF_KEYUP
-        } else {
-            KEYBD_EVENT_FLAGS(0)
-        };
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: vk,
-                    wScan: 0,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-pub fn send_paste() -> Result<(), String> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, VK_CONTROL, VK_V,
-    };
-
-    // Four-event Ctrl+V sequence. Matches the macOS CGEvent pattern: the
-    // modifier brackets the letter so the target app sees a fully formed
-    // accelerator rather than a lone V. `dwExtraInfo` is zero — we're not
-    // tagging these as "ours" because no consumer in the paste path needs
-    // to distinguish synthetic events from hardware ones.
-    let events = [
-        win::make_key(VK_CONTROL, false),
-        win::make_key(VK_V, false),
-        win::make_key(VK_V, true),
-        win::make_key(VK_CONTROL, true),
-    ];
-
-    unsafe {
-        let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
-        if sent as usize != events.len() {
-            return Err(format!(
-                "SendInput delivered {} of {} events — the input desktop may be locked (secure attention sequence) or a higher-integrity window is intercepting.",
-                sent,
-                events.len()
-            ));
-        }
-    }
-
-    Ok(())
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-pub fn send_paste() -> Result<(), String> {
-    Err("synthetic paste is not yet implemented on this platform".into())
 }
 
 #[cfg(all(test, target_os = "macos"))]

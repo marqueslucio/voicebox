@@ -7,6 +7,8 @@ import stat
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from sqlalchemy.orm import load_only
+
 from .. import config
 from ..database import Capture, CaptureSettings
 from ..database import session
@@ -77,6 +79,23 @@ def remove_audio(stored_path: str) -> None:
         os.close(fd)
 
 
+def remove_unshared_audio(row, db):
+    name = _capture_name(row.audio_path)
+    if name is None:
+        return
+    paths = (
+        f"captures/{name}",
+        f"data/captures/{name}",
+        str(config.get_data_dir() / "captures" / name),
+    )
+    shared = db.query(Capture.audio_path).filter(
+        Capture.id != row.id,
+        Capture.audio_path.in_(paths),
+    ).first()
+    if shared is None:
+        remove_audio(row.audio_path)
+
+
 def sweep(db, *, now: datetime | None = None, dry_run: bool = False) -> dict[str, int]:
     """Delete eligible records; report actual or, for dry_run, planned counts and bytes."""
     now = now or datetime.now(timezone.utc)
@@ -89,7 +108,9 @@ def sweep(db, *, now: datetime | None = None, dry_run: bool = False) -> dict[str
         raise ValueError("Invalid capture retention settings")
     audio_cutoff = now - timedelta(hours=hours)
     history_cutoff = now - timedelta(days=days)
-    rows = db.query(Capture).all()
+    rows = db.query(Capture).options(load_only(
+        Capture.id, Capture.created_at, Capture.source, Capture.audio_path,
+    )).all()
     result = {"audio_files": 0, "audio_bytes": 0, "history_entries": 0, "errors": 0}
 
     # Keep an audio file if any still-live row refers to it.

@@ -31,7 +31,7 @@ class STTBackendRouter:
         self.validate_model(model_size)
         if model_size == MODEL_SIZE:
             return ParakeetSTTBackend()._is_model_cached(model_size)
-        return is_model_cached(WHISPER_HF_REPOS[model_size], weight_extensions=(".safetensors", ".bin", ".npz"))
+        return is_model_cached(WHISPER_HF_REPOS[model_size])
 
     def is_loaded(self):
         backend = self._backend
@@ -70,8 +70,7 @@ class STTBackendRouter:
             if download_task is not None and download_task.cancelled.is_set():
                 raise DownloadCancelled("Model download cancelled")
             backend = self._select(model_size)
-            if model_size == MODEL_SIZE:
-                backend._download_task = download_task
+            backend._download_task = download_task
             if download_task is not None and download_task.cancelled.is_set():
                 raise DownloadCancelled("Model download cancelled")
             asyncio.run(backend.load_model_async(model_size))
@@ -84,8 +83,7 @@ class STTBackendRouter:
     def _transcribe_sync(self, audio_path, language, model_size):
         with self._lock:
             backend = self._select(model_size)
-            if model_size == MODEL_SIZE:
-                backend._download_task = None
+            backend._download_task = None
             return asyncio.run(backend.transcribe(audio_path, language, model_size))
 
     async def transcribe(self, audio_path, language=None, model_size=None):

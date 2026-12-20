@@ -41,6 +41,7 @@ export function DictateWindow() {
         if (/accessibility/i.test(msg)) {
           emit('system:accessibility-missing').catch(() => {});
         }
+        emit('capture:copy-error', msg).catch(() => {});
         console.warn('[dictate] copy or paste failed:', err);
       }
     },
@@ -65,8 +66,9 @@ export function DictateWindow() {
     const unlistens: Promise<UnlistenFn>[] = [];
     unlistens.push(
       listen<{ focus: FocusSnapshot | null }>('dictate:start', (event) => {
-        focusRef.current = event.payload?.focus ?? null;
-        sessionRef.current.startRecording();
+        if (sessionRef.current.startRecording()) {
+          focusRef.current = event.payload?.focus ?? null;
+        }
       }),
     );
     unlistens.push(

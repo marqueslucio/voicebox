@@ -6,14 +6,9 @@ interface ServerStore {
   serverUrl: string;
   setServerUrl: (url: string) => void;
 
-  isConnected: boolean;
-  setIsConnected: (connected: boolean) => void;
-
   mode: 'local' | 'remote';
-  setMode: (mode: 'local' | 'remote') => void;
 
   keepServerRunningOnClose: boolean;
-  setKeepServerRunningOnClose: (keepRunning: boolean) => void;
 
   customModelsDir: string | null;
   setCustomModelsDir: (dir: string | null) => void;
@@ -42,21 +37,6 @@ export function getDefaultServerUrl(): string {
   return fallback;
 }
 
-export function isLoopbackVoiceboxServerUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    return (
-      parsed.port === '17495' &&
-      (parsed.hostname === '127.0.0.1' ||
-        parsed.hostname === 'localhost' ||
-        parsed.hostname === '[::1]' ||
-        parsed.hostname === '::1')
-    );
-  } catch {
-    return false;
-  }
-}
-
 export const useServerStore = create<ServerStore>()(
   persist(
     (set, get) => ({
@@ -69,14 +49,9 @@ export const useServerStore = create<ServerStore>()(
         }
       },
 
-      isConnected: false,
-      setIsConnected: (connected) => set({ isConnected: connected }),
-
       mode: 'local',
-      setMode: (mode) => set({ mode }),
 
       keepServerRunningOnClose: false,
-      setKeepServerRunningOnClose: (keepRunning) => set({ keepServerRunningOnClose: keepRunning }),
 
       customModelsDir: null,
       setCustomModelsDir: (dir) => set({ customModelsDir: dir }),

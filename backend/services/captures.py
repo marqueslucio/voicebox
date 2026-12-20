@@ -7,32 +7,28 @@ uploaded file). Storage mirrors the generations flow: audio lives under
 ``data/captures/<id>.wav`` and rows live in the ``captures`` table.
 """
 
-import contextlib
+import asyncio
+from contextlib import suppress
 import json
 import logging
 import uuid
 from pathlib import Path
 from typing import Optional
 
-import soundfile as sf
 from sqlalchemy.orm import Session
 
 from .. import config
 from ..database import Capture as DBCapture
 from ..models import CaptureResponse, RefinementFlagsModel
-from ..utils.audio import load_audio
+from ..utils.audio import load_audio, save_audio, trim_trailing_silence
 from .transcript_cleanup import collapse_repetitive_artifacts
-from .retention import audio_available, remove_audio
+from .retention import audio_available, remove_unshared_audio
 from .transcribe import get_whisper_model
 
 logger = logging.getLogger(__name__)
 
 
 VALID_SOURCES = {"dictation", "recording", "file"}
-# Suffixes whisper's miniaudio loader can read directly. Anything outside
-# this set has to go through librosa for decode + a soundfile transcode
-# before whisper sees it.
-WHISPER_NATIVE_FORMATS = (".wav", ".mp3", ".flac", ".ogg")
 
 
 def _to_response(row: DBCapture) -> CaptureResponse:
@@ -59,6 +55,21 @@ def _to_response(row: DBCapture) -> CaptureResponse:
     )
 
 
+def _prepare_audio(audio_bytes, raw_path, audio_path):
+    try:
+        raw_path.write_bytes(audio_bytes)
+        audio, sr = load_audio(str(raw_path), sample_rate=24000)
+        trimmed = trim_trailing_silence(audio)
+        is_wav = audio_bytes[:4] in (b"RIFF", b"RF64") and audio_bytes[8:12] == b"WAVE"
+        if len(trimmed) != len(audio) or not is_wav or raw_path != audio_path:
+            save_audio(trimmed, str(audio_path), sr)
+        return int(len(trimmed) / sr * 1000)
+    finally:
+        if raw_path != audio_path:
+            with suppress(OSError):
+                raw_path.unlink(missing_ok=True)
+
+
 async def create_capture(
     *,
     audio_bytes: bytes,
@@ -77,71 +88,20 @@ async def create_capture(
     if suffix not in (".wav", ".mp3", ".m4a", ".flac", ".ogg", ".webm"):
         suffix = ".wav"
 
-    raw_path = config.get_captures_dir() / f"{capture_id}{suffix}"
-    written_files: list[Path] = []
+    captures_dir = config.get_captures_dir()
+    if captures_dir.is_symlink():
+        raise ValueError("Captures directory must not be a symlink")
+    raw_path = captures_dir / f"{capture_id}{suffix}"
+    audio_path = captures_dir / f"{capture_id}.wav"
 
     try:
-        raw_path.write_bytes(audio_bytes)
-        written_files.append(raw_path)
-
-        # Decode once with librosa — its audioread fallback handles webm/opus
-        # via ffmpeg, which miniaudio (used inside mlx-audio's whisper) can't.
-        # The decoded array gives us an accurate duration and becomes the
-        # canonical WAV we hand to whisper.
+        preparation = asyncio.create_task(asyncio.to_thread(_prepare_audio, audio_bytes, raw_path, audio_path))
         try:
-            audio, sr = load_audio(str(raw_path))
-            duration_ms = int((len(audio) / sr) * 1000) if sr else None
-        except Exception as decode_err:
-            logger.warning(
-                "Could not decode capture %s (%s): %r", capture_id, suffix, decode_err
-            )
-            audio, sr = None, None
-            duration_ms = None
-
-        # Trim TRAILING silence before Whisper sees the audio. Whisper
-        # hallucinates learned closing phrases on trailing silence
-        # ("Ja. Ja. Vielen Dank.", "Thanks for watching") — the quiet tail
-        # between the last spoken word and the chord release is exactly
-        # where they are born, so cut it off at the source. Tail-only on
-        # purpose: first words are often spoken quietly while the chord
-        # hand is still settling, and a leading trim was observed eating
-        # them ("Ich muss das jetzt…" → "Jetzt…"). top_db=40 is
-        # conservative — only near-silence relative to the recording's
-        # peak is dropped, quiet speech and in-sentence pauses survive.
-        trimmed = False
-        if audio is not None and sr:
-            import librosa  # already the decoder behind load_audio
-
-            _, (_, speech_end) = librosa.effects.trim(audio, top_db=40)
-            if 0 < speech_end < len(audio):
-                audio = audio[:speech_end]
-                duration_ms = int((len(audio) / sr) * 1000)
-                trimmed = True
-
-        if audio is None or sr is None:
-            # Decode failed. Only pass the file straight to whisper if the
-            # source is a format its miniaudio loader can still read — webm,
-            # m4a, etc. would just 500 later. Surface a clean error instead.
-            if suffix not in WHISPER_NATIVE_FORMATS:
-                raise ValueError(
-                    f"Could not decode {suffix} audio — the recording may be empty or corrupt"
-                )
-            audio_path = raw_path
-        elif suffix == ".wav":
-            audio_path = raw_path
-            if trimmed:
-                # Persist the trimmed take so the stored capture, its
-                # duration, and what Whisper transcribes stay one thing.
-                sf.write(str(raw_path), audio, sr, format="WAV")
-        else:
-            # Transcode to WAV so downstream loaders (miniaudio, soundfile) work
-            # regardless of what format the client shipped.
-            audio_path = config.get_captures_dir() / f"{capture_id}.wav"
-            sf.write(str(audio_path), audio, sr, format="WAV")
-            written_files.append(audio_path)
-            with contextlib.suppress(OSError):
-                raw_path.unlink()
-                written_files.remove(raw_path)
+            duration_ms = await asyncio.shield(preparation)
+        except asyncio.CancelledError:
+            with suppress(Exception):
+                await preparation
+            raise
 
         whisper = get_whisper_model()
         resolved_stt = stt_model or whisper.model_size
@@ -164,18 +124,13 @@ async def create_capture(
         )
         db.add(row)
         db.commit()
-        db.refresh(row)
-    except Exception:
-        # Anything between the first write and the commit means the audio on
-        # disk has no row pointing at it — clean up so data/captures doesn't
-        # accumulate orphan blobs across failed transcribes.
-        for path in written_files:
-            try:
-                path.unlink()
-            except OSError:
-                pass
+    except (Exception, asyncio.CancelledError):
+        for path in (raw_path, audio_path):
+            with suppress(OSError):
+                path.unlink(missing_ok=True)
         raise
 
+    db.refresh(row)
     return _to_response(row)
 
 
@@ -183,7 +138,7 @@ def list_captures(db: Session, limit: int = 50, offset: int = 0) -> tuple[list[C
     total = db.query(DBCapture).count()
     rows = (
         db.query(DBCapture)
-        .order_by(DBCapture.created_at.desc())
+        .order_by(DBCapture.created_at.desc(), DBCapture.id.desc())
         .limit(limit)
         .offset(offset)
         .all()
@@ -201,7 +156,7 @@ def delete_capture(capture_id: str, db: Session) -> bool:
     if not row:
         return False
 
-    remove_audio(row.audio_path)
+    remove_unshared_audio(row, db)
 
     db.delete(row)
     db.commit()
@@ -218,6 +173,8 @@ async def retranscribe_capture(
     if not row:
         return None
 
+    if not audio_available(row.audio_path):
+        raise FileNotFoundError(f"Audio for capture {capture_id} is missing")
     resolved = config.resolve_storage_path(row.audio_path)
     if not resolved or not resolved.exists():
         raise FileNotFoundError(f"Audio for capture {capture_id} is missing")
@@ -230,8 +187,7 @@ async def retranscribe_capture(
 
     row.transcript_raw = transcript
     row.stt_model = resolved_stt
-    if language:
-        row.language = language
+    row.language = language
     # Refined text is stale after a fresh STT pass — force a re-refine.
     row.transcript_refined = None
     row.llm_model = None

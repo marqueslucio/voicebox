@@ -45,9 +45,6 @@ pub fn init() {
     macos::init();
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn init() {}
-
 #[cfg(target_os = "macos")]
 mod macos {
     use super::{FALLBACK_V_KEYCODE, V_KEYCODE};
@@ -82,10 +79,7 @@ mod macos {
     #[link(name = "Carbon", kind = "framework")]
     extern "C" {
         fn TISCopyCurrentKeyboardLayoutInputSource() -> TISInputSourceRef;
-        fn TISGetInputSourceProperty(
-            source: TISInputSourceRef,
-            key: CFStringRef,
-        ) -> *mut c_void;
+        fn TISGetInputSourceProperty(source: TISInputSourceRef, key: CFStringRef) -> *mut c_void;
         fn LMGetKbdType() -> u8;
         fn UCKeyTranslate(
             keyboard_layout: *const u8,
