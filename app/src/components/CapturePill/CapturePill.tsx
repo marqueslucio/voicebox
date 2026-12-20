@@ -1,4 +1,3 @@
-import { motion } from 'framer-motion';
 import { AlertCircle } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/lib/utils/cn';
@@ -29,23 +28,10 @@ export function PillAudioBars({ mode }: { mode: 'generating' | 'playing' | 'idle
   return (
     <div className="flex items-center gap-[2px] h-5 shrink-0">
       {[0, 1, 2, 3, 4].map((i) => (
-        <motion.div
+        <div
           key={`${mode}-${i}`}
-          className={cn('w-[3px] rounded-full', mode === 'idle' ? 'bg-accent/30' : 'bg-accent')}
-          animate={
-            mode === 'generating'
-              ? { height: ['6px', '16px', '6px'] }
-              : mode === 'playing'
-                ? { height: ['8px', '14px', '4px', '12px', '8px'] }
-                : { height: '8px' }
-          }
-          transition={
-            mode === 'generating'
-              ? { duration: 0.6, repeat: Infinity, delay: i * 0.08, ease: 'easeInOut' }
-              : mode === 'playing'
-                ? { duration: 1.2, repeat: Infinity, delay: i * 0.15, ease: 'easeInOut' }
-                : { duration: 0.4, ease: 'easeOut' }
-          }
+          className={cn('pill-bar w-[3px] rounded-full', `pill-bar-${mode}`, mode === 'idle' ? 'bg-accent/30' : 'bg-accent')}
+          style={{ animationDelay: `${i * (mode === 'generating' ? 0.08 : 0.15)}s` }}
         />
       ))}
     </div>

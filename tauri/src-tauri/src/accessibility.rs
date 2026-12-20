@@ -30,13 +30,3 @@ mod ffi {
 pub fn is_trusted() -> bool {
     unsafe { ffi::AXIsProcessTrusted() }
 }
-
-#[cfg(target_os = "windows")]
-pub fn is_trusted() -> bool {
-    true
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-pub fn is_trusted() -> bool {
-    false
-}

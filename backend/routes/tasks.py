@@ -7,7 +7,6 @@ from fastapi import APIRouter
 from .. import models
 from ..utils.progress import get_progress_manager
 from ..utils.tasks import get_task_manager
-from fastapi import HTTPException
 
 router = APIRouter()
 
@@ -20,10 +19,7 @@ async def clear_all_tasks():
 
     task_manager.clear_all()
 
-    with progress_manager._lock:
-        progress_manager._progress.clear()
-        progress_manager._last_notify_time.clear()
-        progress_manager._last_notify_progress.clear()
+    progress_manager.reset()
 
     return {"message": "All task state cleared"}
 
@@ -35,63 +31,24 @@ async def get_active_tasks():
     progress_manager = get_progress_manager()
 
     active_downloads = []
-    task_manager_downloads = task_manager.get_active_downloads()
-    progress_active = progress_manager.get_all_active()
-
-    download_map = {task.model_name: task for task in task_manager_downloads}
-    progress_map = {p["model_name"]: p for p in progress_active}
-
-    all_model_names = set(download_map.keys()) | set(progress_map.keys())
-    for model_name in all_model_names:
+    download_map = {task.model_name: task for task in task_manager.get_active_downloads()}
+    progress_map = {data["model_name"]: data for data in progress_manager.get_all_active()}
+    for model_name in download_map.keys() | progress_map.keys():
         task = download_map.get(model_name)
-        progress = progress_map.get(model_name)
-
+        progress = progress_map.get(model_name) or progress_manager.get_progress(model_name) or {}
         if task:
-            error = task.error
-            if not error:
-                with progress_manager._lock:
-                    pm_data = progress_manager._progress.get(model_name)
-                    if pm_data:
-                        error = pm_data.get("error")
-            prog = progress or {}
-            if not prog:
-                with progress_manager._lock:
-                    pm_data = progress_manager._progress.get(model_name)
-                    if pm_data:
-                        prog = pm_data
-            active_downloads.append(
-                models.ActiveDownloadTask(
-                    model_name=model_name,
-                    status=task.status,
-                    started_at=task.started_at,
-                    error=error,
-                    progress=prog.get("progress"),
-                    current=prog.get("current"),
-                    total=prog.get("total"),
-                    filename=prog.get("filename"),
-                )
-            )
-        elif progress:
-            timestamp_str = progress.get("timestamp")
-            if timestamp_str:
-                try:
-                    started_at = datetime.fromisoformat(timestamp_str.replace("Z", "+00:00"))
-                except (ValueError, AttributeError):
-                    started_at = datetime.utcnow()
-            else:
+            started_at = task.started_at
+        else:
+            try:
+                started_at = datetime.fromisoformat(progress.get("timestamp", "").replace("Z", "+00:00"))
+            except (ValueError, AttributeError):
                 started_at = datetime.utcnow()
-
-            active_downloads.append(
-                models.ActiveDownloadTask(
-                    model_name=model_name,
-                    status=progress.get("status", "downloading"),
-                    started_at=started_at,
-                    error=progress.get("error"),
-                    progress=progress.get("progress"),
-                    current=progress.get("current"),
-                    total=progress.get("total"),
-                    filename=progress.get("filename"),
-                )
-            )
-
+        active_downloads.append(models.ActiveDownloadTask(
+            model_name=model_name,
+            status=task.status if task else progress.get("status", "downloading"),
+            started_at=started_at,
+            error=(task.error if task else None) or progress.get("error"),
+            progress=progress.get("progress"), current=progress.get("current"),
+            total=progress.get("total"), filename=progress.get("filename"),
+        ))
     return models.ActiveTasksResponse(downloads=active_downloads)
