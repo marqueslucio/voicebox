@@ -1,75 +1,3 @@
-export function createAudioUrl(audioId: string, serverUrl: string): string {
-  return `${serverUrl}/audio/${audioId}`;
-}
-
-export function downloadAudio(url: string, filename: string): void {
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-}
-
-export function formatAudioDuration(seconds: number): string {
-  const mins = Math.floor(seconds / 60);
-  const secs = Math.floor(seconds % 60);
-  return `${mins}:${secs.toString().padStart(2, '0')}`;
-}
-
-/**
- * Get audio duration from a File.
- * If the file has a recordedDuration property (from recording hooks),
- * use that instead of trying to read metadata. This fixes issues on Windows
- * where WebM files from MediaRecorder don't have proper duration metadata.
- *
- * For uploaded files we use AudioContext.decodeAudioData which fully decodes
- * the audio and returns the exact duration. This is more reliable than
- * HTMLMediaElement.duration which can return incorrect large values for VBR
- * MP3 files that lack a proper XING/VBRI header.
- */
-export async function getAudioDuration(
-  file: File & { recordedDuration?: number },
-): Promise<number> {
-  if (file.recordedDuration !== undefined && Number.isFinite(file.recordedDuration)) {
-    return file.recordedDuration;
-  }
-
-  // Use Web Audio API for accurate duration — avoids VBR MP3 metadata issues.
-  try {
-    const audioContext = new AudioContext();
-    try {
-      const arrayBuffer = await file.arrayBuffer();
-      const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
-      return audioBuffer.duration;
-    } finally {
-      await audioContext.close();
-    }
-  } catch {
-    // Fallback: read duration from the media element (less accurate but works for WAV).
-    return new Promise((resolve, reject) => {
-      const audio = new Audio();
-      const url = URL.createObjectURL(file);
-
-      audio.addEventListener('loadedmetadata', () => {
-        URL.revokeObjectURL(url);
-        if (Number.isFinite(audio.duration) && audio.duration > 0) {
-          resolve(audio.duration);
-        } else {
-          reject(new Error('Audio file has invalid duration metadata'));
-        }
-      });
-
-      audio.addEventListener('error', () => {
-        URL.revokeObjectURL(url);
-        reject(new Error('Failed to load audio file'));
-      });
-
-      audio.src = url;
-    });
-  }
-}
-
 async function decodeToBuffer(audioBlob: Blob): Promise<AudioBuffer> {
   const audioContext = new AudioContext();
   try {
@@ -78,14 +6,6 @@ async function decodeToBuffer(audioBlob: Blob): Promise<AudioBuffer> {
     // Close the context to free resources.
     await audioContext.close();
   }
-}
-
-/**
- * Convert any audio blob to WAV format using Web Audio API.
- * This ensures compatibility without requiring ffmpeg on the backend.
- */
-export async function convertToWav(audioBlob: Blob): Promise<Blob> {
-  return audioBufferToWav(await decodeToBuffer(audioBlob));
 }
 
 /**

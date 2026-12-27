@@ -1,58 +1,7 @@
-# Backend Tests
+# Backend tests
 
-Manual test scripts for debugging and validating backend functionality.
+Run `just test-backend` from the repository root after `just setup-python`. The suite exercises the FastAPI contract, model switching and cancellation, offline loading, download progress, audio processing, capture retention and path handling.
 
-## Test Files
+For an end-to-end check, use a temporary directory with `python -m backend.main --data-dir <temporary-directory> --port 8000` in the project environment. Choose another free port if needed. Use synthetic audio and compare the transcript, model and duration returned by `POST /captures` for Whisper and Parakeet. Test the packaged server as well, since imported modules and native libraries can differ from the development environment.
 
-### `test_generation_progress.py`
-Tests TTS generation with SSE progress monitoring to identify UX issues where users see download progress even when the model is already cached.
-
-**Usage:**
-```bash
-cd backend
-python tests/test_generation_progress.py
-```
-
-**Prerequisites:**
-- Server must be running (`python main.py`)
-- At least one voice profile must exist
-
-### `test_real_download.py`
-Tests real model download with SSE progress monitoring.
-
-**Usage:**
-```bash
-cd backend
-# Delete cache first to force fresh download
-rm -rf ~/.cache/huggingface/hub/models--openai--whisper-base
-python tests/test_real_download.py
-```
-
-**Prerequisites:**
-- Server must be running (`python main.py`)
-
-### `test_progress.py`
-Unit tests for ProgressManager and HFProgressTracker functionality.
-
-**Usage:**
-```bash
-cd backend
-python tests/test_progress.py
-```
-
-### `test_check_progress_state.py`
-Debugging script to inspect the internal state of ProgressManager and TaskManager.
-
-**Usage:**
-```bash
-cd backend
-python tests/test_check_progress_state.py
-```
-
-## Notes
-
-These are manual test scripts, not automated unit tests. They're designed for:
-- Debugging progress tracking issues
-- Validating SSE event streams
-- Monitoring real-time download behavior
-- Inspecting internal state during development
+Use `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` with existing cached models to check offline transcription. For download or deletion tests, set `VOICEBOX_MODELS_DIR` to a separate temporary cache before starting the server. The manual download script `test_whisper_download.py` targets port 8000 and can download real weights. It is separate from the automated suite.

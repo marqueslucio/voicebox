@@ -11,8 +11,8 @@ case "$MODE" in
 esac
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BACKEND_PYTHON="$ROOT_DIR/backend/venv/bin/python"
-DATA_DIR="${VOICEBOX_DATA_DIR:-$HOME/Library/Application Support/sh.voicebox.app}"
+BACKEND_PYTHON="${VOICEBOX_PYTHON:-$ROOT_DIR/backend/venv/bin/python}"
+DATA_DIR="${VOICEBOX_DATA_DIR:-$HOME/Library/Application Support/sh.voicebox.app.dev}"
 MODELS_DIR="${VOICEBOX_MODELS_DIR:-$HOME/.cache/huggingface/hub}"
 DEV_CONFIG="$ROOT_DIR/tauri/src-tauri/tauri.dev.conf.json"
 PORT=17494

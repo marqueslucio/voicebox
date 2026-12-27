@@ -1,11 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { invoke } from '@tauri-apps/api/core';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { Check, Copy, Mic, Settings2, Square } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import logo from '@/assets/voicebox-logo.png';
-import { AccessibilityNotice } from '@/components/AccessibilityGate/AccessibilityGate';
-import { InputMonitoringNotice } from '@/components/InputMonitoringGate/InputMonitoringGate';
+import { PermissionNotice } from '@/components/PermissionNotice';
 import { ChordPicker } from '@/components/ChordPicker/ChordPicker';
 import { TitleBarDragRegion } from '@/components/TitleBarDragRegion';
 import { apiClient } from '@/lib/api/client';
@@ -14,6 +13,7 @@ import { parseRetention } from '@/lib/retention';
 import { isSTTLanguageSupported } from '@/lib/constants/stt';
 import { useCaptureRecordingSession } from '@/lib/hooks/useCaptureRecordingSession';
 import { useDictationReadiness } from '@/lib/hooks/useDictationReadiness';
+import { useChordSync } from '@/lib/hooks/useChordSync';
 import { useCaptureSettings } from '@/lib/hooks/useSettings';
 import { defaultChordKeys, displayLabelForKey } from '@/lib/utils/keyCodes';
 
@@ -28,8 +28,9 @@ export function DictationApp() {
   const [error, setError] = useState<string | null>(null);
   const [chord, setChord] = useState<'push' | 'toggle' | null>(null);
   const [deleteModel, setDeleteModel] = useState<string | null>(null);
-  const { settings, isError: settingsError, update, updateAsync } = useCaptureSettings();
-  const readiness = useDictationReadiness();
+  const { settings, isError: settingsError, saveError, resetSaveError, update, updateAsync } = useCaptureSettings();
+  const readiness = useDictationReadiness(settings?.stt_model);
+  useChordSync(settings, readiness.canRecord && chord === null, setError);
   const captures = useQuery({
     queryKey: ['captures', historyPage],
     queryFn: () => apiClient.listCaptures(50, historyPage * 50),
@@ -43,8 +44,14 @@ export function DictationApp() {
   const models = useQuery({
     queryKey: ['model-status'],
     queryFn: () => apiClient.getModelStatus(),
-    refetchInterval: 3000,
+    enabled: (query) => page === 'settings' || query.state.data?.models.some((model) => model.downloading) === true,
+    staleTime: 0,
+    refetchOnWindowFocus: 'always',
+    refetchInterval: (query) => query.state.data?.models.some((model) => model.downloading) ? 3000 : false,
   });
+  useEffect(() => {
+    if (models.data) void queryClient.invalidateQueries({ queryKey: ['capture-readiness'] });
+  }, [models.data, queryClient]);
   const refresh = () => {
     queryClient.invalidateQueries({ queryKey: ['model-status'] });
     queryClient.invalidateQueries({ queryKey: ['capture-readiness'] });
@@ -69,7 +76,8 @@ export function DictationApp() {
   });
   const copy = async (text: string, id: string) => {
     try {
-      await invoke('paste_final_text', { text, focus: null, allowAutoPaste: false });
+      if (!isTauri()) await navigator.clipboard.writeText(text);
+      else await invoke('paste_final_text', { text, focus: null, allowAutoPaste: false });
       setCopied(id);
       setError(null);
     } catch (e) {
@@ -83,14 +91,23 @@ export function DictationApp() {
     },
   });
   useEffect(() => {
+    if (!isTauri()) return;
     const unlisten = listen('capture:created', () => {
       setHistoryPage(0);
       queryClient.invalidateQueries({ queryKey: ['captures'] });
+      queryClient.invalidateQueries({ queryKey: ['model-status'] });
     });
     return () => {
-      void unlisten.then((fn) => fn());
+      void unlisten.then((fn) => fn()).catch(console.warn);
     };
   }, [queryClient]);
+  useEffect(() => {
+    if (!isTauri()) return;
+    const subscription = listen<string>('capture:copy-error', ({ payload }) => {
+      setError('Copy or paste failed: ' + payload);
+    });
+    return () => { void subscription.then((unsubscribe) => unsubscribe()).catch(console.warn); };
+  }, []);
   const pushKeys = settings?.chord_push_to_talk_keys ?? defaultChordKeys('push');
   const toggleKeys = settings?.chord_toggle_to_talk_keys ?? defaultChordKeys('toggle');
   const sttModel = settings?.stt_model ?? 'turbo';
@@ -123,13 +140,13 @@ export function DictationApp() {
           </button>
         </nav>
       </header>
-      {error && (
+      {(error || saveError) && (
         <div
           role="alert"
           className="mx-6 mt-4 rounded-lg bg-destructive/10 p-3 text-sm text-destructive"
         >
-          {error}
-          <button className="float-right" onClick={() => setError(null)} aria-label="Dismiss">
+          {error || `Could not save settings: ${String(saveError)}`}
+          <button className="float-right" onClick={() => { setError(null); resetSaveError(); }} aria-label="Dismiss">
             ×
           </button>
         </div>
@@ -146,13 +163,23 @@ export function DictationApp() {
                       ? 'Listening…'
                       : session.isBusy
                         ? 'Transcribing…'
-                        : 'Ready to dictate'}
+                        : settingsError
+                          ? 'Transcription unavailable'
+                          : readiness.isLoading
+                          ? 'Checking transcription model…'
+                          : readiness.stt?.ready ? 'Ready to dictate' : 'Transcription unavailable'}
                 </h2>
                 <p className="text-sm text-muted-foreground mt-1">
                   {session.errorMessage ||
-                    (readiness.stt?.ready
-                      ? 'Your words stay on this Mac.'
-                      : 'Download a transcription model in Settings to begin.')}
+                    (settingsError
+                      ? 'Could not load settings.'
+                      : readiness.isError
+                      ? 'Could not check the transcription model.'
+                      : readiness.isLoading
+                        ? 'Checking local files…'
+                        : readiness.stt?.ready
+                          ? 'Your words stay on this Mac.'
+                          : 'Download a transcription model in Settings to begin.')}
                 </p>
               </div>
               <button
@@ -196,7 +223,7 @@ export function DictationApp() {
                         {text || 'No transcript'}
                       </p>
                       <p className="text-xs text-muted-foreground mt-2">
-                        {new Date(capture.created_at).toLocaleString()}
+                        {new Date(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(capture.created_at) ? capture.created_at : `${capture.created_at}Z`).toLocaleString()}
                       </p>
                     </div>
                     <button
@@ -285,6 +312,8 @@ export function DictationApp() {
                   {isSTTLanguageSupported(sttModel, 'hi') && <option value="hi">Hindi</option>}
                 </select>
               </label>
+              {models.isLoading && <p role="status">Loading models…</p>}
+              {models.isError && <p role="alert">Could not load models. Reopen Settings to retry.</p>}
               <div className="mt-5 divide-y divide-border">
                 {models.data?.models.map((model) => (
                   <div
@@ -293,6 +322,9 @@ export function DictationApp() {
                   >
                     <div>
                       <p className="text-sm font-medium">{model.display_name}</p>
+                      {model.error && !model.downloading && (
+                        <p role="alert" className="text-sm text-destructive">{model.error}</p>
+                      )}
                       <p className="text-xs text-muted-foreground">
                         {model.downloading
                           ? 'Downloading…'
@@ -357,11 +389,6 @@ export function DictationApp() {
                   </div>
                 ))}
               </div>
-              {models.isError && (
-                <p role="alert" className="text-sm text-destructive">
-                  Could not load models.
-                </p>
-              )}
             </section>
             {settingsError && (
               <p role="alert" className="text-sm text-destructive">
@@ -376,10 +403,18 @@ export function DictationApp() {
                 <input
                   type="checkbox"
                   checked={settings?.hotkey_enabled ?? false}
-                  onChange={(e) => update({ hotkey_enabled: e.target.checked })}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    if (checked && isTauri()) {
+                      void invoke<boolean>('request_input_monitoring_permission')
+                        .then(() => queryClient.invalidateQueries({ queryKey: ['system-permission', 'input_monitoring'] }))
+                        .catch((err) => setError(String(err)));
+                    }
+                    update({ hotkey_enabled: checked });
+                  }}
                 />
               </label>
-              <InputMonitoringNotice enabled={settings?.hotkey_enabled ?? false} />
+              {settings?.hotkey_enabled && <PermissionNotice kind="input_monitoring" />}
               {(['push', 'toggle'] as const).map((kind) => (
                 <div className="flex items-center justify-between py-3 text-sm" key={kind}>
                   <span>{kind === 'push' ? 'Hold to dictate' : 'Toggle dictation'}</span>
@@ -395,6 +430,12 @@ export function DictationApp() {
                 initialKeys={chord === 'push' ? pushKeys : toggleKeys}
                 onCancel={() => setChord(null)}
                 onSave={(keys) => {
+                  const other = new Set(chord === 'push' ? toggleKeys : pushKeys);
+                  if (new Set(keys).size === other.size && keys.every((key) => other.has(key))) {
+                    setError('Choose different shortcuts for hold and toggle dictation.');
+                    setChord(null);
+                    return;
+                  }
                   if (chord === 'push') update({ chord_push_to_talk_keys: keys });
                   else update({ chord_toggle_to_talk_keys: keys });
                   setChord(null);
@@ -408,7 +449,7 @@ export function DictationApp() {
                   onChange={(e) => update({ allow_auto_paste: e.target.checked })}
                 />
               </label>
-              <AccessibilityNotice />
+              {(settings?.allow_auto_paste ?? true) && <PermissionNotice kind="accessibility" />}
               <p className="text-xs text-muted-foreground mt-4">
                 Microphone access is managed in macOS System Settings → Privacy &amp; Security →
                 Microphone.

@@ -89,64 +89,51 @@ struct Active {
 impl HotkeyMonitor {
     /// Build the monitor with initial bindings. Equivalent to constructing
     /// an empty monitor and calling [`Self::update_bindings`] once.
-    pub fn spawn(app: AppHandle, bindings: Bindings) -> Self {
+    pub fn spawn(app: AppHandle, bindings: Bindings) -> Result<Self, String> {
         let mut m = Self { app, active: None };
-        m.apply(bindings);
-        m
+        m.apply(bindings)?;
+        Ok(m)
     }
 
-    /// Swap in a fresh set of chord bindings. Tears down the existing
-    /// `ChordMatcher` (which stops keytap's chord worker thread and
-    /// closes the OS tap) and spawns a new one. No-op for the "all
-    /// empty" case so "disable hotkey" doesn't keep a tap running for
-    /// no reason.
-    pub fn update_bindings(&mut self, bindings: Bindings) {
-        self.apply(bindings);
+    /// Replace the matcher and dispatcher, leaving the monitor quiet for empty bindings.
+    pub fn update_bindings(&mut self, bindings: Bindings) -> Result<(), String> {
+        self.apply(bindings)
     }
 
-    fn apply(&mut self, bindings: Bindings) {
-        // Tear down any existing matcher + dispatcher first. The
-        // dispatcher sees the shutdown flag on its next recv_timeout
-        // (≤100ms) and returns; joining waits for that. Dropping the
-        // ChordMatcher stops keytap's chord-worker thread and the
-        // underlying Tap.
+    fn stop(&mut self) {
         if let Some(active) = self.active.take() {
             active.shutdown.store(true, Ordering::Relaxed);
             let _ = active.dispatcher.join();
         }
+    }
 
+    fn apply(&mut self, bindings: Bindings) -> Result<(), String> {
+        self.stop();
         if bindings.values().all(|set| set.is_empty()) {
-            return;
+            return Ok(());
         }
 
-        let matcher = match build_matcher(&bindings) {
-            Ok(m) => m,
-            Err(err) => {
-                eprintln!(
-                    "HotkeyMonitor: ChordMatcher build failed ({err}). Global chord detection is disabled. On macOS, grant Input Monitoring in System Settings → Privacy & Security → Input Monitoring and relaunch."
-                );
-                return;
-            }
-        };
-
+        let matcher = build_matcher(&bindings)
+            .map_err(|err| format!("Could not start global shortcut detection: {err}"))?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_for_thread = shutdown.clone();
         let app = self.app.clone();
         let dispatcher = thread::Builder::new()
             .name("voicebox-hotkey-dispatcher".into())
             .spawn(move || dispatcher_loop(app, matcher, shutdown_for_thread))
-            .expect("spawn hotkey dispatcher thread");
+            .map_err(|err| format!("Could not start global shortcut dispatcher: {err}"))?;
 
-        self.active = Some(Active { dispatcher, shutdown });
+        self.active = Some(Active {
+            dispatcher,
+            shutdown,
+        });
+        Ok(())
     }
 }
 
 impl Drop for HotkeyMonitor {
     fn drop(&mut self) {
-        if let Some(active) = self.active.take() {
-            active.shutdown.store(true, Ordering::Relaxed);
-            let _ = active.dispatcher.join();
-        }
+        self.stop();
     }
 }
 
@@ -158,18 +145,13 @@ fn build_matcher(bindings: &Bindings) -> Result<ChordMatcher<ChordAction>, keyta
     let mut builder = ChordMatcher::builder();
     if let Some(keys) = bindings.get(&ChordAction::PushToTalk) {
         if !keys.is_empty() {
-            builder = builder.add(
-                ChordAction::PushToTalk,
-                Chord::of(keys.iter().copied()),
-            );
+            builder = builder.add(ChordAction::PushToTalk, Chord::of(keys.iter().copied()));
         }
     }
     if let Some(keys) = bindings.get(&ChordAction::ToggleToTalk) {
         if !keys.is_empty() {
-            builder = builder.add_toggle(
-                ChordAction::ToggleToTalk,
-                Chord::of(keys.iter().copied()),
-            );
+            builder =
+                builder.add_toggle(ChordAction::ToggleToTalk, Chord::of(keys.iter().copied()));
         }
     }
     // Skip the cancel chord when the user bound Escape themselves — two
@@ -181,17 +163,16 @@ fn build_matcher(bindings: &Bindings) -> Result<ChordMatcher<ChordAction>, keyta
     builder.build()
 }
 
-fn dispatcher_loop(
-    app: AppHandle,
-    matcher: ChordMatcher<ChordAction>,
-    shutdown: Arc<AtomicBool>,
-) {
+fn dispatcher_loop(app: AppHandle, matcher: ChordMatcher<ChordAction>, shutdown: Arc<AtomicBool>) {
     while !shutdown.load(Ordering::Relaxed) {
         match matcher.recv_timeout(Duration::from_millis(100)) {
             Ok(event) => process_event(&app, &matcher, event),
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
         }
+    }
+    if let Some(window) = app.get_webview_window(DICTATE_WINDOW_LABEL) {
+        let _ = window.emit("dictate:stop", ());
     }
 }
 
@@ -208,7 +189,10 @@ fn process_event(
         ChordEvent::Start { id, .. } => {
             apply_effect(app, Effect::StartRecording(id));
         }
-        ChordEvent::End { id: end_id, time: end_time } => {
+        ChordEvent::End {
+            id: end_id,
+            time: end_time,
+        } => {
             // Peek for an immediately-following Start. keytap emits
             // End+Start atomically (same Instant) when the held set
             // transitions between registered chords — our 5 ms window
@@ -219,10 +203,12 @@ fn process_event(
                 // Never coalesce across the cancel chord — Escape held while
                 // a dictation chord is released is a Stop plus a Cancel, not
                 // a push-to-talk upgrade.
-                Ok(ChordEvent::Start { id: start_id, time: start_time })
-                    if start_time == end_time
-                        && end_id != ChordAction::Cancel
-                        && start_id != ChordAction::Cancel =>
+                Ok(ChordEvent::Start {
+                    id: start_id,
+                    time: start_time,
+                }) if start_time == end_time
+                    && end_id != ChordAction::Cancel
+                    && start_id != ChordAction::Cancel =>
                 {
                     apply_effect(app, Effect::RestartRecording(start_id));
                 }

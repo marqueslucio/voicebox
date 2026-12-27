@@ -3,8 +3,6 @@
 from dataclasses import dataclass, field
 from typing import Optional
 
-from ..utils import hf_offline_patch  # noqa: F401
-
 WHISPER_HF_REPOS = {
     "base": "openai/whisper-base",
     "small": "openai/whisper-small",
@@ -26,43 +24,11 @@ class ModelConfig:
 
 def _get_whisper_configs() -> list[ModelConfig]:
     """Return Whisper STT model configs."""
-    return [
-        ModelConfig(
-            model_name="whisper-base",
-            display_name="Whisper Base",
-            engine="whisper",
-            hf_repo_id="openai/whisper-base",
-            model_size="base",
-        ),
-        ModelConfig(
-            model_name="whisper-small",
-            display_name="Whisper Small",
-            engine="whisper",
-            hf_repo_id="openai/whisper-small",
-            model_size="small",
-        ),
-        ModelConfig(
-            model_name="whisper-medium",
-            display_name="Whisper Medium",
-            engine="whisper",
-            hf_repo_id="openai/whisper-medium",
-            model_size="medium",
-        ),
-        ModelConfig(
-            model_name="whisper-large",
-            display_name="Whisper Large",
-            engine="whisper",
-            hf_repo_id="openai/whisper-large-v3",
-            model_size="large",
-        ),
-        ModelConfig(
-            model_name="whisper-turbo",
-            display_name="Whisper Turbo",
-            engine="whisper",
-            hf_repo_id="openai/whisper-large-v3-turbo",
-            model_size="turbo",
-        ),
-    ]
+    return [ModelConfig(
+        model_name=f"whisper-{size}", display_name=f"Whisper {size.title()}",
+        engine="whisper", hf_repo_id=repo, model_size=size,
+    ) for size, repo in WHISPER_HF_REPOS.items()]
+
 
 
 def get_stt_model_configs() -> list[ModelConfig]:

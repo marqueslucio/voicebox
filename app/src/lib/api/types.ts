@@ -94,20 +94,8 @@ export interface CaptureReadinessResponse {
   stt: ModelReadiness;
 }
 
-export interface HealthResponse {
-  status: string;
-  model_loaded: boolean;
-  model_downloaded?: boolean;
-  model_size?: string;
-  gpu_available: boolean;
-  gpu_type?: string;
-  vram_used_mb?: number;
-  backend_type?: string;
-  backend_variant?: string; // "cpu", "cuda", or "rocm"
-  supports_rocm?: boolean; // AMD GPU on Windows — the ROCm backend is applicable
-}
-
 export interface ModelStatus {
+  error?: string | null;
   model_name: string;
   display_name: string;
   hf_repo_id?: string; // HuggingFace repository ID
@@ -119,8 +107,4 @@ export interface ModelStatus {
 
 export interface ModelStatusListResponse {
   models: ModelStatus[];
-}
-
-export interface ModelDownloadRequest {
-  model_name: string;
 }

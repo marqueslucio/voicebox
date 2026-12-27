@@ -11,13 +11,12 @@ from ..backends import check_model_cached, get_stt_model_configs
 from ..database import Capture as DBCapture, get_db
 from ..services import captures as captures_service
 from ..services import settings as settings_service
+from ..services.retention import audio_available
+from ..services.transcribe import resolve_transcription_settings
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
-
-UPLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MB
-
 
 @router.post("/captures", response_model=models.CaptureCreateResponse)
 async def create_capture_endpoint(
@@ -28,20 +27,13 @@ async def create_capture_endpoint(
     db: Session = Depends(get_db),
 ):
     """Upload audio, run STT, persist the capture."""
-    chunks = []
-    while chunk := await file.read(UPLOAD_CHUNK_SIZE):
-        chunks.append(chunk)
-    audio_bytes = b"".join(chunks)
+    audio_bytes = await file.read()
 
     if not audio_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
     saved = settings_service.get_capture_settings(db)
-    resolved_stt = stt_model or saved.stt_model
-    if language is None:
-        resolved_language = None if saved.language == "auto" else saved.language
-    else:
-        resolved_language = None if language == "auto" else language
+    resolved_stt, resolved_language = resolve_transcription_settings(stt_model, language, db, saved=saved)
 
     try:
         capture = await captures_service.create_capture(
@@ -95,6 +87,8 @@ async def get_capture_audio_endpoint(capture_id: str, db: Session = Depends(get_
     if not row:
         raise HTTPException(status_code=404, detail="Capture not found")
 
+    if not audio_available(row.audio_path):
+        raise HTTPException(status_code=404, detail="Audio file not found")
     audio_path = config.resolve_storage_path(row.audio_path)
     if audio_path is None or not audio_path.exists():
         raise HTTPException(status_code=404, detail="Audio file not found")
@@ -158,12 +152,7 @@ async def retranscribe_capture_endpoint(
     request: models.CaptureRetranscribeRequest,
     db: Session = Depends(get_db),
 ):
-    saved = settings_service.get_capture_settings(db)
-    resolved_stt = request.model or saved.stt_model
-    if request.language is None:
-        resolved_language = None if saved.language == "auto" else saved.language
-    else:
-        resolved_language = request.language
+    resolved_stt, resolved_language = resolve_transcription_settings(request.model, request.language, db)
 
     try:
         capture = await captures_service.retranscribe_capture(

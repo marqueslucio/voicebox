@@ -18,9 +18,9 @@
 //!     and queues the prompt. The user still has to flip the toggle on; this
 //!     just gets us into the list.
 //!
-//! `enable_hotkey` calls `request` on first invocation so the prompt fires
-//! from a deterministic, user-initiated point (the Captures toggle) instead
-//! of as a side-effect of keytap's `Tap` creating its CGEventTap.
+//! `request_input_monitoring_permission` calls `request` explicitly when the
+//! user enables Global shortcuts. Startup and disabling never request access;
+//! `enable_hotkey` only checks existing trust before creating the event tap.
 //!
 //! Windows / Linux don't gate keyboard taps behind a TCC-style permission,
 //! so those branches return `true`.
@@ -69,14 +69,4 @@ pub fn is_trusted() -> bool {
 #[cfg(target_os = "macos")]
 pub fn request() -> bool {
     unsafe { ffi::IOHIDRequestAccess(ffi::REQUEST_TYPE_LISTEN_EVENT) }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn is_trusted() -> bool {
-    true
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn request() -> bool {
-    true
 }

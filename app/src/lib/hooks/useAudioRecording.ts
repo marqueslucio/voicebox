@@ -3,7 +3,6 @@ import { usePlatform } from '@/platform/PlatformContext';
 import { convertRecordingToWav } from '@/lib/utils/audio';
 
 interface UseAudioRecordingOptions {
-  maxDurationSeconds?: number;
   onRecordingComplete?: (blob: Blob, duration?: number) => void;
 }
 
@@ -88,7 +87,6 @@ function probeAudioFlow(stream: MediaStream, onLive: () => void): () => void {
 }
 
 export function useAudioRecording({
-  maxDurationSeconds,
   onRecordingComplete,
 }: UseAudioRecordingOptions = {}) {
   const platform = usePlatform();
@@ -96,7 +94,6 @@ export function useAudioRecording({
   const [duration, setDuration] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
   const streamRef = useRef<MediaStream | null>(null);
   const timerRef = useRef<number | null>(null);
   const startTimeRef = useRef<number | null>(null);
@@ -107,6 +104,10 @@ export function useAudioRecording({
   const liveProbeRef = useRef<(() => void) | null>(null);
 
   const releaseStream = useCallback(() => {
+    if (timerRef.current !== null) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
     liveProbeRef.current?.();
     liveProbeRef.current = null;
     streamRef.current?.getTracks().forEach((track) => track.stop());
@@ -144,10 +145,10 @@ export function useAudioRecording({
   const startRecording = useCallback(async () => {
     try {
       setError(null);
-      chunksRef.current = [];
       cancelledRef.current = false;
       pendingStopRef.current = false;
       setDuration(0);
+      startTimeRef.current = null;
 
       // Check if getUserMedia is available
       // In Tauri, navigator.mediaDevices might not be available immediately
@@ -183,6 +184,10 @@ export function useAudioRecording({
       // mic indicator, no system-wide output ducking).
       releaseStream();
       const stream = await navigator.mediaDevices.getUserMedia(MIC_CONSTRAINTS);
+      if (cancelledRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       streamRef.current = stream;
 
       // Create MediaRecorder with preferred MIME type
@@ -195,25 +200,25 @@ export function useAudioRecording({
         delete options.mimeType;
       }
 
+      const chunks: Blob[] = [];
       const mediaRecorder = new MediaRecorder(stream, options);
       mediaRecorderRef.current = mediaRecorder;
 
       mediaRecorder.ondataavailable = (event) => {
         if (event.data.size > 0) {
-          chunksRef.current.push(event.data);
+          chunks.push(event.data);
         }
       };
 
       mediaRecorder.onstop = async () => {
-        // Snapshot the cancellation flag and recorded duration immediately —
-        // cancelRecording() clears chunks and sets cancelledRef synchronously
-        // before this async handler runs, so we must check it first.
+        if (mediaRecorderRef.current !== mediaRecorder) return;
+        setIsRecording(false);
         const wasCancelled = cancelledRef.current;
         const recordedDuration = startTimeRef.current
           ? (Date.now() - startTimeRef.current) / 1000
           : undefined;
 
-        const webmBlob = new Blob(chunksRef.current, { type: 'audio/webm' });
+        const webmBlob = new Blob(chunks, { type: mediaRecorder.mimeType || 'audio/webm' });
 
         // Drop the mic immediately. Holding it open would keep the macOS
         // recording indicator lit and keep other apps' audio ducked.
@@ -225,8 +230,10 @@ export function useAudioRecording({
         // Convert to WAV format to avoid needing ffmpeg on backend
         try {
           const wavBlob = await convertRecordingToWav(webmBlob);
+          if (cancelledRef.current || mediaRecorderRef.current !== mediaRecorder) return;
           onRecordingComplete?.(wavBlob, recordedDuration);
         } catch (err) {
+          if (cancelledRef.current || mediaRecorderRef.current !== mediaRecorder) return;
           console.error('Error converting audio to WAV:', err);
           // Fallback to original blob if conversion fails
           onRecordingComplete?.(webmBlob, recordedDuration);
@@ -234,6 +241,11 @@ export function useAudioRecording({
       };
 
       mediaRecorder.onerror = (event) => {
+        if (mediaRecorderRef.current !== mediaRecorder) return;
+        cancelledRef.current = true;
+        mediaRecorderRef.current = null;
+        releaseStream();
+        setIsRecording(false);
         setError('Recording error occurred');
         console.error('MediaRecorder error:', event);
       };
@@ -242,6 +254,7 @@ export function useAudioRecording({
       // flip once the mic actually delivers samples — the UI must not claim
       // "Recording" while words can still be lost to mic spin-up.
       const onAudioLive = () => {
+        if (mediaRecorderRef.current !== mediaRecorder) return;
         liveProbeRef.current = null;
         // Released while the capture unit was still ramping — stopRecording
         // has already run, so don't arm a recording that's over.
@@ -253,30 +266,16 @@ export function useAudioRecording({
           if (startTimeRef.current) {
             const elapsed = (Date.now() - startTimeRef.current) / 1000;
             setDuration(elapsed);
-
-            // Auto-stop at max duration when the caller opts in — dictation
-            // sessions pass undefined and run until the user releases the
-            // chord or hits stop; voice-clone sample recorders pass 29s to
-            // keep reference clips short.
-            if (maxDurationSeconds !== undefined && elapsed >= maxDurationSeconds) {
-              if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-                mediaRecorderRef.current.stop();
-                setIsRecording(false);
-                if (timerRef.current !== null) {
-                  clearInterval(timerRef.current);
-                  timerRef.current = null;
-                }
-              }
-            }
           }
         }, 100);
       };
 
       mediaRecorder.onstart = () => {
+        if (mediaRecorderRef.current !== mediaRecorder) return;
         // Chord already released during spin-up: end immediately. The tiny
         // blob is surfaced as "Recording too short" by the session layer.
         if (pendingStopRef.current) {
-          mediaRecorder.stop();
+          if (mediaRecorder.state === 'recording') mediaRecorder.stop();
           return;
         }
         liveProbeRef.current = probeAudioFlow(stream, onAudioLive);
@@ -288,6 +287,8 @@ export function useAudioRecording({
       // exactly one dataavailable on stop() with a valid container.
       mediaRecorder.start();
     } catch (err) {
+      releaseStream();
+      mediaRecorderRef.current = null;
       const errorMessage =
         err instanceof Error
           ? err.message
@@ -295,7 +296,7 @@ export function useAudioRecording({
       setError(errorMessage);
       setIsRecording(false);
     }
-  }, [maxDurationSeconds, onRecordingComplete, releaseStream]);
+  }, [onRecordingComplete, releaseStream]);
 
   const stopRecording = useCallback(() => {
     // Mark unconditionally: if the recorder is still spinning up, onstart
@@ -313,32 +314,11 @@ export function useAudioRecording({
     }
   }, []);
 
-  const cancelRecording = useCallback(() => {
-    pendingStopRef.current = true;
-    if (mediaRecorderRef.current) {
-      cancelledRef.current = true; // Must be set before stop() triggers onstop
-      chunksRef.current = [];
-      if (mediaRecorderRef.current.state !== 'inactive') {
-        mediaRecorderRef.current.stop();
-      }
-      setIsRecording(false);
-      setDuration(0);
-    }
-
-    releaseStream();
-
-    if (timerRef.current !== null) {
-      clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
-  }, [releaseStream]);
-
   // Cleanup on unmount
   useEffect(() => {
     return () => {
-      if (timerRef.current !== null) {
-        clearInterval(timerRef.current);
-      }
+      cancelledRef.current = true;
+      mediaRecorderRef.current = null;
       releaseStream();
     };
   }, [releaseStream]);
@@ -350,6 +330,5 @@ export function useAudioRecording({
     prewarm,
     startRecording,
     stopRecording,
-    cancelRecording,
   };
 }

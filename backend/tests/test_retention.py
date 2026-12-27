@@ -244,3 +244,18 @@ def test_manual_delete_preserves_row_when_unlink_fails(db, tmp_path, monkeypatch
         delete_capture("safe", db)
     assert db.query(Capture).count() == 1
     assert (root / "safe.wav").exists()
+
+
+def test_manual_delete_preserves_shared_audio_until_last_reference(db, tmp_path):
+    from backend.services.captures import delete_capture
+
+    root = tmp_path / "captures"
+    root.mkdir()
+    audio = root / "shared.wav"
+    audio.write_bytes(b"shared")
+    add(db, "first", timedelta(hours=1), path="captures/shared.wav")
+    add(db, "second", timedelta(hours=1), path="data/captures/shared.wav")
+    assert delete_capture("first", db)
+    assert audio.read_bytes() == b"shared"
+    assert delete_capture("second", db)
+    assert not audio.exists()

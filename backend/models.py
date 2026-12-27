@@ -199,6 +199,7 @@ class ModelStatus(BaseModel):
     downloading: bool = False  # True if download is in progress
     size_mb: Optional[float] = None
     loaded: bool = False
+    error: str | None = None
 
 
 class ModelStatusListResponse(BaseModel):

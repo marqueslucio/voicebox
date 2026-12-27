@@ -4,8 +4,9 @@ Audio processing utilities.
 
 import numpy as np
 import soundfile as sf
-import librosa
-from typing import Tuple, Optional
+import audioread
+import soxr
+from typing import Tuple
 
 
 def load_audio(
@@ -24,8 +25,38 @@ def load_audio(
     Returns:
         Tuple of (audio_array, sample_rate)
     """
-    audio, sr = librosa.load(path, sr=sample_rate, mono=mono)
-    return audio, sr
+    try:
+        try:
+            audio, sr = sf.read(path, dtype="float32", always_2d=True)
+            audio = audio.T
+        except (RuntimeError, sf.LibsndfileError):
+            with audioread.audio_open(path) as source:
+                sr = source.samplerate
+                chunks = [np.frombuffer(block, dtype="<i2") for block in source]
+                audio = np.concatenate(chunks).astype(np.float32) / 32768
+                audio = audio.reshape(-1, source.channels).T
+        if not audio.size or not np.isfinite(audio).all():
+            raise ValueError("Audio is empty or invalid")
+        if audio.shape[0] == 1:
+            audio = audio[0]
+        elif mono:
+            audio = audio.mean(axis=0)
+        if sr != sample_rate:
+            audio = soxr.resample(audio.T, sr, sample_rate, quality="HQ").T
+        return np.ascontiguousarray(audio, dtype=np.float32), sample_rate
+    except Exception as exc:
+        raise ValueError(f"Could not decode audio: {exc}") from exc
+
+
+def trim_trailing_silence(audio: np.ndarray) -> np.ndarray:
+    """Match librosa's centered 2048/512 RMS trim, retaining quiet beginnings."""
+    padded = np.pad(audio, (1024, 1024))
+    frames = np.lib.stride_tricks.sliding_window_view(padded, 2048)[::512]
+    power = np.einsum('ij,ij->i', frames, frames) / frames.shape[1]
+    db = 10 * np.log10(np.maximum(1e-10, power))
+    nonzero = np.flatnonzero(db - np.max(db) > -40)
+    end = min(len(audio), (nonzero[-1] + 1) * 512) if nonzero.size else 0
+    return audio[:end] if 0 < end < len(audio) else audio
 
 
 def save_audio(

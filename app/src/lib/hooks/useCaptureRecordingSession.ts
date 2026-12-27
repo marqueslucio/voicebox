@@ -3,7 +3,7 @@ import { emit as tauriEmit } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PillState } from '@/components/CapturePill/CapturePill';
 import { apiClient } from '@/lib/api/client';
-import type { CaptureListResponse, CaptureResponse, CaptureSource } from '@/lib/api/types';
+import type { CaptureResponse, CaptureSource } from '@/lib/api/types';
 import { useAudioRecording } from '@/lib/hooks/useAudioRecording';
 
 /**
@@ -69,10 +69,9 @@ export interface UseCaptureRecordingSessionResult {
   /** A capture is on the wire (transcribing). Starting a new
    *  recording is refused while this holds — see startRecording. */
   isBusy: boolean;
-  isUploading: boolean;
   /** One-shot mic warm-up — see useAudioRecording.prewarm. */
   prewarmMic: () => void;
-  startRecording: () => void;
+  startRecording: () => boolean;
   stopRecording: () => void;
   toggleRecording: () => void;
   /** Abandon the capture currently being transcribed. */
@@ -91,7 +90,7 @@ export function useCaptureRecordingSession(
   options: UseCaptureRecordingSessionOptions = {},
 ): UseCaptureRecordingSessionResult {
   const queryClient = useQueryClient();
-  const [pillState, setPillState] = useState<CapturePillState>('hidden');
+  const [pillState, updatePillState] = useState<CapturePillState>('hidden');
   const [frozenElapsedMs, setFrozenElapsedMs] = useState(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const restTimerRef = useRef<number | null>(null);
@@ -99,7 +98,10 @@ export function useCaptureRecordingSession(
 
   // Mutation callbacks close over stale pillState otherwise.
   const pillStateRef = useRef<CapturePillState>('hidden');
-  pillStateRef.current = pillState;
+  const setPillState = useCallback((state: CapturePillState) => {
+    pillStateRef.current = state;
+    updatePillState(state);
+  }, []);
 
   const onCaptureCreatedRef = useRef(options.onCaptureCreated);
   onCaptureCreatedRef.current = options.onCaptureCreated;
@@ -176,11 +178,6 @@ export function useCaptureRecordingSession(
       apiClient.createCapture(file, { source }),
     onMutate: () => ({ generation: captureGenerationRef.current }),
     onSuccess: (capture, _variables, context) => {
-      queryClient.setQueryData<CaptureListResponse>(['captures'], (prev) => {
-        if (!prev) return prev;
-        if (prev.items.some((c) => c.id === capture.id)) return prev;
-        return { ...prev, items: [capture, ...prev.items], total: prev.total + 1 };
-      });
       queryClient.invalidateQueries({ queryKey: ['captures'] });
       broadcastCreated(capture);
       onCaptureCreatedRef.current?.(capture);
@@ -244,13 +241,13 @@ export function useCaptureRecordingSession(
   }, [recordError, showError]);
 
   const startRecording = useCallback(() => {
-    if (isRecording) return;
+    if (isRecording) return false;
     // A capture in flight owns the pill until it lands. Without this, a
     // second chord press mid-transcription would silently throw the result
     // away (no paste, no completed pill) and start over. 'starting' is in
     // the set because isRecording is still false during mic spin-up.
     const state = pillStateRef.current;
-    if (state === 'starting' || state === 'transcribing') return;
+    if (state === 'starting' || state === 'recording' || state === 'transcribing') return false;
     clearRestTimer();
     // A pending error timer would otherwise hide the pill mid-recording.
     clearErrorTimer();
@@ -262,6 +259,7 @@ export function useCaptureRecordingSession(
     // isRecording turns true (MediaRecorder.onstart).
     setPillState('starting');
     beginAudioRecording();
+    return true;
   }, [isRecording, beginAudioRecording, clearRestTimer, clearErrorTimer]);
 
   useEffect(() => {
@@ -271,7 +269,7 @@ export function useCaptureRecordingSession(
   }, [isRecording]);
 
   const toggleRecording = useCallback(() => {
-    if (isRecording) {
+    if (isRecording || pillStateRef.current === 'starting') {
       stopRecording();
       return;
     }
@@ -301,8 +299,7 @@ export function useCaptureRecordingSession(
     pillElapsedMs,
     errorMessage,
     isRecording,
-    isBusy: pillState === 'transcribing',
-    isUploading: uploadMutation.isPending,
+    isBusy: pillState === 'transcribing' || (pillState === 'recording' && !isRecording),
     prewarmMic,
     startRecording,
     stopRecording,

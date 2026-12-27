@@ -1,6 +1,3 @@
-// Prevents additional console window on Windows in release, DO NOT REMOVE!!
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-
 mod accessibility;
 mod clipboard;
 mod focus_capture;
@@ -13,7 +10,10 @@ mod keyboard_layout;
 mod synthetic_keys;
 
 use std::sync::Mutex;
-use tauri::{command, State, Manager, WindowEvent, Emitter, Listener, RunEvent, WebviewUrl, WebviewWindowBuilder, PhysicalPosition};
+use tauri::{
+    command, Emitter, Listener, Manager, PhysicalPosition, RunEvent, State, WebviewUrl,
+    WebviewWindowBuilder, WindowEvent,
+};
 use tauri_plugin_shell::ShellExt;
 
 pub const DICTATE_WINDOW_LABEL: &str = "dictate";
@@ -101,9 +101,7 @@ pub(crate) fn pill_position(monitor: &tauri::Monitor) -> tauri::LogicalPosition<
     let pos = monitor.position().to_logical::<f64>(scale);
     let size = monitor.size().to_logical::<f64>(scale);
     let x = pos.x + (size.width - DICTATE_WINDOW_WIDTH) / 2.0;
-    let y = pos.y + size.height
-        - DICTATE_WINDOW_HEIGHT
-        - size.height * PILL_BOTTOM_MARGIN_FRAC;
+    let y = pos.y + size.height - DICTATE_WINDOW_HEIGHT - size.height * PILL_BOTTOM_MARGIN_FRAC;
     tauri::LogicalPosition::new(x, y)
 }
 
@@ -133,144 +131,130 @@ pub(crate) const SERVER_PORT: u16 = 17494;
 #[cfg(not(feature = "dev-isolation"))]
 pub(crate) const SERVER_PORT: u16 = 17495;
 
-/// Find a voicebox-server process listening on a given port (Windows only).
-///
-/// Uses PowerShell `Get-NetTCPConnection` to look up the PID owning the port,
-/// then verifies via `tasklist` that it's a voicebox process. The caller is
-/// responsible for checking port occupancy first (e.g. `TcpStream::connect_timeout`).
-/// Replaces the previous `netstat -ano` approach which failed on systems with
-/// corrupted system DLLs (see #277).
-#[cfg(windows)]
-fn find_voicebox_pid_on_port(port: u16) -> Option<u32> {
-    use std::process::Command;
-
-    // Use PowerShell's Get-NetTCPConnection to find the PID listening on the port.
-    // This is a built-in cmdlet that doesn't depend on netstat.exe.
-    let ps_script = format!(
-        "Get-NetTCPConnection -LocalPort {} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess",
-        port
-    );
-    if let Ok(output) = Command::new("powershell")
-        .args(["-NoProfile", "-Command", &ps_script])
-        .output()
-    {
-        let output_str = String::from_utf8_lossy(&output.stdout);
-        for line in output_str.lines() {
-            if let Ok(pid) = line.trim().parse::<u32>() {
-                // Verify this PID is a voicebox process
-                if let Ok(tasklist_output) = Command::new("tasklist")
-                    .args(["/FI", &format!("PID eq {}", pid), "/FO", "CSV", "/NH"])
-                    .output()
-                {
-                    let tasklist_str = String::from_utf8_lossy(&tasklist_output.stdout);
-                    if tasklist_str.to_lowercase().contains("voicebox") {
-                        return Some(pid);
-                    }
-                }
-            }
-        }
-    }
-
-    None
-}
-
-/// Check if a Voicebox server is responding on the given port.
-///
-/// Sends an HTTP GET to `/health` and returns `true` only if the response
-/// is valid JSON matching the Voicebox `HealthResponse` schema — specifically
-/// `status` must be `"healthy"`, and both `model_loaded` and `gpu_available`
-/// must be present as booleans. This prevents misidentifying an unrelated
-/// service that happens to expose a `/health` endpoint.
-#[allow(dead_code)] // Used in platform-specific cfg blocks
-fn check_health(port: u16) -> bool {
-    let url = format!("http://127.0.0.1:{}/health", port);
-    match reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(3))
-        .build()
-    {
-        Ok(client) => match client.get(&url).send() {
-            Ok(resp) => {
-                if !resp.status().is_success() {
-                    return false;
-                }
-                // Parse as JSON and validate Voicebox-specific fields
-                match resp.json::<serde_json::Value>() {
-                    Ok(body) => {
-                        body.get("status").and_then(|v| v.as_str()) == Some("healthy")
-                            && body.get("model_loaded").map(|v| v.is_boolean()).unwrap_or(false)
-                            && body.get("gpu_available").map(|v| v.is_boolean()).unwrap_or(false)
-                    }
-                    Err(_) => false,
-                }
-            }
-            Err(_) => false,
-        },
-        Err(_) => false,
-    }
-}
-
 struct ServerState {
     child: Mutex<Option<tauri_plugin_shell::process::CommandChild>>,
-    server_pid: Mutex<Option<u32>>,
+    lifecycle: tokio::sync::Mutex<()>,
     keep_running_on_close: Mutex<bool>,
     models_dir: Mutex<Option<String>>,
-    /// Override the backend selection: Some("cpu") forces the CPU sidecar even
-    /// when GPU binaries exist (solving the Windows catch-22 where an active
-    /// .exe cannot be deleted), while Some("cuda")/Some("rocm") pin a specific
-    /// GPU variant when more than one is installed. None uses the on-disk
-    /// default (ROCm preferred, then CUDA). Persisted to disk so the choice
-    /// survives an app restart.
-    backend_override: Mutex<Option<String>>,
+    remote: Mutex<bool>,
 }
 
-fn backend_override_file(data_dir: &std::path::Path) -> std::path::PathBuf {
-    data_dir.join("backend_override")
+fn stop_owned_server(state: &ServerState) -> Result<(), String> {
+    if let Some(mut child) = state.child.lock().unwrap().take() {
+        child
+            .write(b"shutdown\n")
+            .map_err(|e| format!("Failed to stop server: {e}"))?;
+    }
+    Ok(())
 }
 
-fn read_persisted_backend_override(data_dir: &std::path::Path) -> Option<String> {
-    std::fs::read_to_string(backend_override_file(data_dir))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+fn emit_server_log(
+    app: &tauri::AppHandle,
+    event: &tauri_plugin_shell::process::CommandEvent,
+) -> bool {
+    use tauri_plugin_shell::process::CommandEvent;
+    let (stream, bytes) = match event {
+        CommandEvent::Stdout(line) => ("stdout", line),
+        CommandEvent::Stderr(line) => ("stderr", line),
+        _ => return false,
+    };
+    let line = String::from_utf8_lossy(bytes);
+    println!("Server {stream}: {line}");
+    let _ = app.emit(
+        "server-log",
+        serde_json::json!({"stream": stream, "line": line.trim_end()}),
+    );
+    // Startup complete precedes binding the port; only the listening signal is ready.
+    line.contains("Uvicorn running on")
 }
 
-fn write_persisted_backend_override(data_dir: &std::path::Path, value: Option<&str>) {
-    let path = backend_override_file(data_dir);
-    match value {
-        Some(v) => {
-            let _ = std::fs::create_dir_all(data_dir);
-            if let Err(e) = std::fs::write(&path, v) {
-                println!("Failed to persist backend override: {}", e);
+fn is_server_port_open() -> bool {
+    std::net::TcpStream::connect_timeout(
+        &format!("127.0.0.1:{SERVER_PORT}").parse().unwrap(),
+        std::time::Duration::from_millis(250),
+    )
+    .is_ok()
+}
+
+async fn launch_server(
+    app: tauri::AppHandle,
+    state: &ServerState,
+    remote: Option<bool>,
+    models_dir: Option<String>,
+) -> Result<String, String> {
+    if let Some(dir) = models_dir {
+        *state.models_dir.lock().unwrap() = if dir.is_empty() { None } else { Some(dir) };
+    }
+    if let Some(remote) = remote {
+        *state.remote.lock().unwrap() = remote;
+    }
+    let url = format!("http://127.0.0.1:{SERVER_PORT}");
+    if state.child.lock().unwrap().is_some() {
+        return Ok(url);
+    }
+    if is_server_port_open() {
+        return Err(format!(
+            "Port {SERVER_PORT} is already in use. Close the application using it and retry."
+        ));
+    }
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+    let mut command = app
+        .shell()
+        .sidecar("voicebox-server")
+        .map_err(|e| e.to_string())?
+        .args([
+            "--data-dir",
+            &data_dir.to_string_lossy(),
+            "--port",
+            &SERVER_PORT.to_string(),
+            "--parent-pid",
+            &std::process::id().to_string(),
+        ]);
+    if *state.remote.lock().unwrap() {
+        command = command.args(["--host", "0.0.0.0"]);
+    }
+    if let Some(dir) = state.models_dir.lock().unwrap().as_ref() {
+        command = command.env("VOICEBOX_MODELS_DIR", dir);
+    }
+    let (mut rx, child) = command
+        .spawn()
+        .map_err(|e| format!("Failed to spawn server: {e}"))?;
+    let pid = child.pid();
+    *state.child.lock().unwrap() = Some(child);
+    let startup = async {
+        while let Some(event) = rx.recv().await {
+            if emit_server_log(&app, &event) {
+                return Ok(());
+            }
+            if let tauri_plugin_shell::process::CommandEvent::Terminated(status) = event {
+                return Err(format!("Server exited during startup: {status:?}"));
             }
         }
-        None => {
-            let _ = std::fs::remove_file(&path);
+        Err("Server output closed during startup".into())
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(120), startup).await {
+        Ok(Ok(())) => {}
+        result => {
+            let error = match result {
+                Ok(Err(e)) => e,
+                _ => "Server startup timed out after 120 seconds".into(),
+            };
+            let _ = stop_owned_server(state);
+            return Err(error);
         }
     }
-}
-
-/// Run `<exe> --version` with a 10-second timeout to avoid hanging Tauri startup.
-/// Returns the last whitespace-delimited token from stdout (e.g. "0.4.4"), or None on any failure.
-async fn probe_binary_version(exe: &std::path::Path, cwd: &std::path::Path) -> Option<String> {
-    let mut cmd = tokio::process::Command::new(exe);
-    cmd.arg("--version")
-        .current_dir(cwd)
-        .kill_on_drop(true);
-
-    match tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output()).await {
-        Ok(Ok(output)) => {
-            let s = String::from_utf8_lossy(&output.stdout);
-            s.trim().split_whitespace().last().map(String::from)
+    tauri::async_runtime::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            emit_server_log(&app, &event);
         }
-        Ok(Err(e)) => {
-            println!("Version probe failed: {}", e);
-            None
+        let state = app.state::<ServerState>();
+        let mut child = state.child.lock().unwrap();
+        if child.as_ref().map(|c| c.pid()) == Some(pid) {
+            child.take();
         }
-        Err(_) => {
-            println!("Version probe timed out after 10s");
-            None
-        }
-    }
+    });
+    Ok(url)
 }
 
 #[command]
@@ -280,494 +264,14 @@ async fn start_server(
     remote: Option<bool>,
     models_dir: Option<String>,
 ) -> Result<String, String> {
-    // Store models_dir for use on restart (empty string means reset to default)
-    if let Some(ref dir) = models_dir {
-        if dir.is_empty() {
-            *state.models_dir.lock().unwrap() = None;
-        } else {
-            *state.models_dir.lock().unwrap() = Some(dir.clone());
-        }
-    }
-    // Check if server is already running (managed by this app instance)
-    if state.child.lock().unwrap().is_some() {
-        return Ok(format!("http://127.0.0.1:{}", SERVER_PORT));
-    }
-
-    if std::net::TcpStream::connect_timeout(
-        &format!("127.0.0.1:{}", SERVER_PORT).parse().unwrap(),
-        std::time::Duration::from_millis(250),
-    ).is_ok() {
-        return Err(format!("Port {} is already in use. Close the application using it and retry.", SERVER_PORT));
-    }
-
-    // Get app data directory
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("Failed to get app data dir: {}", e))?;
-
-    // Ensure data directory exists
-    std::fs::create_dir_all(&data_dir)
-        .map_err(|e| format!("Failed to create data dir: {}", e))?;
-
-    println!("=================================================================");
-    println!("Starting voicebox-server sidecar");
-    println!("Data directory: {:?}", data_dir);
-    println!("Remote mode: {}", remote.unwrap_or(false));
-
-    // Check for ROCm backend in data directory (onedir layout: backends/rocm/)
-    let rocm_binary = {
-        let rocm_dir = data_dir.join("backends").join("rocm");
-        let rocm_name = if cfg!(windows) {
-            "voicebox-server-rocm.exe"
-        } else {
-            "voicebox-server-rocm"
-        };
-        let exe_path = rocm_dir.join(rocm_name);
-        if exe_path.exists() {
-            println!("Found ROCm backend at {:?}", rocm_dir);
-
-            let app_version = app.config().version.clone().unwrap_or_default();
-            let binary_version = probe_binary_version(&exe_path, &rocm_dir).await;
-            let version_ok = if !app_version.is_empty()
-                && binary_version.as_deref() == Some(app_version.as_str())
-            {
-                println!("ROCm binary version {} matches app version", app_version);
-                true
-            } else {
-                println!(
-                    "ROCm binary version mismatch: binary={}, app={}. Falling back to CPU.",
-                    binary_version.as_deref().unwrap_or("<unknown>"),
-                    app_version
-                );
-                false
-            };
-
-            if version_ok {
-                Some(exe_path)
-            } else {
-                None
-            }
-        } else {
-            println!("No ROCm backend found");
-            None
-        }
-    };
-
-    // Check for CUDA backend in data directory (onedir layout: backends/cuda/)
-    let cuda_binary = {
-        let cuda_dir = data_dir.join("backends").join("cuda");
-        let cuda_name = if cfg!(windows) {
-            "voicebox-server-cuda.exe"
-        } else {
-            "voicebox-server-cuda"
-        };
-        let exe_path = cuda_dir.join(cuda_name);
-        if exe_path.exists() {
-            println!("Found CUDA backend at {:?}", cuda_dir);
-
-            // Version check: run --version from the onedir directory so
-            // PyInstaller can find its support files for the fast --version path
-            let app_version = app.config().version.clone().unwrap_or_default();
-            let binary_version = probe_binary_version(&exe_path, &cuda_dir).await;
-            let version_ok = if !app_version.is_empty()
-                && binary_version.as_deref() == Some(app_version.as_str())
-            {
-                println!("CUDA binary version {} matches app version", app_version);
-                true
-            } else {
-                println!(
-                    "CUDA binary version mismatch: binary={}, app={}. Falling back to CPU.",
-                    binary_version.as_deref().unwrap_or("<unknown>"),
-                    app_version
-                );
-                false
-            };
-
-            if version_ok {
-                Some(exe_path)
-            } else {
-                None
-            }
-        } else {
-            println!("No CUDA backend found, using bundled CPU binary");
-            None
-        }
-    };
-
-    let sidecar_result = app.shell().sidecar("voicebox-server");
-
-    let mut sidecar = match sidecar_result {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Failed to get sidecar: {}", e);
-
-            // In dev mode, check if the server is already running (started manually)
-            #[cfg(debug_assertions)]
-            {
-                eprintln!("Dev mode: Checking if server is already running on port {}...", SERVER_PORT);
-
-                // Try to connect to the server port
-                use std::net::TcpStream;
-                if TcpStream::connect_timeout(
-                    &format!("127.0.0.1:{}", SERVER_PORT).parse().unwrap(),
-                    std::time::Duration::from_secs(1),
-                ).is_ok() {
-                    println!("Found server already running on port {}", SERVER_PORT);
-                    return Ok(format!("http://127.0.0.1:{}", SERVER_PORT));
-                }
-
-                eprintln!("");
-                eprintln!("=================================================================");
-                eprintln!("DEV MODE: No server found on port {}", SERVER_PORT);
-                eprintln!("");
-                eprintln!("Start the Python server in a separate terminal:");
-                eprintln!("  bun run dev:server");
-                eprintln!("=================================================================");
-                eprintln!("");
-            }
-
-            return Err(format!("Failed to start server. In dev mode, run 'bun run dev:server' in a separate terminal."));
-        }
-    };
-
-    println!("Sidecar command created successfully");
-
-    // Build common args
-    let data_dir_str = data_dir
-        .to_str()
-        .ok_or_else(|| "Invalid data dir path".to_string())?
-        .to_string();
-    let port_str = SERVER_PORT.to_string();
-    let parent_pid_str = std::process::id().to_string();
-    let is_remote = remote.unwrap_or(false);
-
-    // Resolve the custom models directory from the parameter or stored state
-    let effective_models_dir = models_dir.or_else(|| state.models_dir.lock().unwrap().clone());
-    if let Some(ref dir) = effective_models_dir {
-        println!("Custom models directory: {}", dir);
-    }
-
-    // Respect backend override (e.g., user wants CPU even though a GPU binary
-    // exists, or pinned a specific GPU variant). The in-memory value resets to
-    // None on app launch, so fall back to the persisted choice on disk.
-    let backend_override = {
-        let in_memory = state.backend_override.lock().unwrap().clone();
-        in_memory.or_else(|| read_persisted_backend_override(&data_dir))
-    };
-
-    // Honor a pinned GPU variant by ignoring the other one — but only when the
-    // pinned variant is actually installed, so a stale pin to a deleted backend
-    // self-heals to the default order instead of forcing CPU. With no pin, both
-    // stay eligible and the launch order below prefers ROCm, then CUDA.
-    let pin = backend_override.as_deref();
-    let pin_cuda = pin == Some("cuda") && cuda_binary.is_some();
-    let pin_rocm = pin == Some("rocm") && rocm_binary.is_some();
-    let rocm_binary = if pin_cuda { None } else { rocm_binary };
-    let cuda_binary = if pin_rocm { None } else { cuda_binary };
-
-    // If ROCm binary exists, launch it from the onedir directory.
-    // If CUDA binary exists, launch it from the onedir directory.
-    // .current_dir() is critical: PyInstaller onedir expects all DLLs and
-    // support files relative to the exe.
-    let spawn_result = if backend_override.as_deref() != Some("cpu") {
-        let mut gpu_spawn = None;
-
-        if let Some(ref rocm_path) = rocm_binary {
-            let rocm_dir = rocm_path.parent().unwrap();
-            println!("Launching ROCm backend: {:?} (cwd: {:?})", rocm_path, rocm_dir);
-            let mut cmd = app.shell().command(rocm_path.to_str().unwrap());
-            cmd = cmd.current_dir(rocm_dir);
-            cmd = cmd.args(["--data-dir", &data_dir_str, "--port", &port_str, "--parent-pid", &parent_pid_str]);
-            if is_remote { cmd = cmd.args(["--host", "0.0.0.0"]); }
-            if let Some(ref dir) = effective_models_dir { cmd = cmd.env("VOICEBOX_MODELS_DIR", dir); }
-            match cmd.spawn() {
-                Ok(r) => { gpu_spawn = Some(Ok(r)); }
-                Err(e) => { println!("ROCm spawn failed ({}), trying CUDA/CPU fallback", e); }
-            }
-        }
-
-        if gpu_spawn.is_none() {
-            if let Some(ref cuda_path) = cuda_binary {
-                let cuda_dir = cuda_path.parent().unwrap();
-                println!("Launching CUDA backend: {:?} (cwd: {:?})", cuda_path, cuda_dir);
-                let mut cmd = app.shell().command(cuda_path.to_str().unwrap());
-                cmd = cmd.current_dir(cuda_dir);
-                cmd = cmd.args(["--data-dir", &data_dir_str, "--port", &port_str, "--parent-pid", &parent_pid_str]);
-                if is_remote { cmd = cmd.args(["--host", "0.0.0.0"]); }
-                if let Some(ref dir) = effective_models_dir { cmd = cmd.env("VOICEBOX_MODELS_DIR", dir); }
-                match cmd.spawn() {
-                    Ok(r) => { gpu_spawn = Some(Ok(r)); }
-                    Err(e) => { println!("CUDA spawn failed ({}), falling back to CPU", e); }
-                }
-            }
-        }
-
-        if let Some(result) = gpu_spawn {
-            result
-        } else {
-            // Fall back to bundled CPU sidecar
-            sidecar = sidecar.args(["--data-dir", &data_dir_str, "--port", &port_str, "--parent-pid", &parent_pid_str]);
-            if is_remote { sidecar = sidecar.args(["--host", "0.0.0.0"]); }
-            if let Some(ref dir) = effective_models_dir { sidecar = sidecar.env("VOICEBOX_MODELS_DIR", dir); }
-            println!("Spawning bundled CPU server process...");
-            sidecar.spawn()
-        }
-    } else {
-        // Override forces CPU — use bundled sidecar, GPU binary stays on disk
-        println!("Backend override=cpu: using bundled CPU sidecar");
-        sidecar = sidecar.args(["--data-dir", &data_dir_str, "--port", &port_str, "--parent-pid", &parent_pid_str]);
-        if is_remote {
-            sidecar = sidecar.args(["--host", "0.0.0.0"]);
-        }
-        if let Some(ref dir) = effective_models_dir {
-            sidecar = sidecar.env("VOICEBOX_MODELS_DIR", dir);
-        }
-        sidecar.spawn()
-    };
-
-    let (mut rx, child) = match spawn_result {
-        Ok(result) => result,
-        Err(e) => {
-            eprintln!("Failed to spawn server process: {}", e);
-
-            // In dev mode, check if a manually-started server is available
-            #[cfg(debug_assertions)]
-            {
-                use std::net::TcpStream;
-                if TcpStream::connect_timeout(
-                    &format!("127.0.0.1:{}", SERVER_PORT).parse().unwrap(),
-                    std::time::Duration::from_secs(1),
-                ).is_ok() {
-                    println!("Found manually-started server on port {}", SERVER_PORT);
-                    return Ok(format!("http://127.0.0.1:{}", SERVER_PORT));
-                }
-
-                eprintln!("");
-                eprintln!("=================================================================");
-                eprintln!("DEV MODE: Server binary failed to start");
-                eprintln!("");
-                eprintln!("Start the Python server in a separate terminal:");
-                eprintln!("  bun run dev:server");
-                eprintln!("=================================================================");
-                eprintln!("");
-                return Err("Dev mode: Start server manually with 'bun run dev:server'".to_string());
-            }
-
-            #[cfg(not(debug_assertions))]
-            {
-                eprintln!("This could be due to:");
-                eprintln!("  - Missing or corrupted binary");
-                eprintln!("  - Missing execute permissions");
-                eprintln!("  - Code signing issues on macOS");
-                eprintln!("  - Missing dependencies");
-                return Err(format!("Failed to spawn: {}", e));
-            }
-        }
-    };
-
-    println!("Server process spawned, waiting for ready signal...");
-    println!("=================================================================");
-
-    // Store child process and PID
-    let process_pid = child.pid();
-    *state.server_pid.lock().unwrap() = Some(process_pid);
-    *state.child.lock().unwrap() = Some(child);
-
-    // Wait for server to be ready by listening for startup log
-    // PyInstaller bundles can be slow on first import, especially torch/transformers
-    let timeout = tokio::time::Duration::from_secs(120);
-    let start_time = tokio::time::Instant::now();
-    let mut error_output = Vec::new();
-
-    loop {
-        if start_time.elapsed() > timeout {
-            eprintln!("Server startup timeout after 120 seconds");
-            if !error_output.is_empty() {
-                eprintln!("Collected error output:");
-                for line in &error_output {
-                    eprintln!("  {}", line);
-                }
-            }
-
-            // In dev mode, check if a manual server came up during the wait
-            #[cfg(debug_assertions)]
-            {
-                use std::net::TcpStream;
-                if TcpStream::connect_timeout(
-                    &format!("127.0.0.1:{}", SERVER_PORT).parse().unwrap(),
-                    std::time::Duration::from_secs(1),
-                ).is_ok() {
-                    // Kill the placeholder process
-                    let _ = state.child.lock().unwrap().take();
-                    println!("Found manually-started server on port {}", SERVER_PORT);
-                    return Ok(format!("http://127.0.0.1:{}", SERVER_PORT));
-                }
-            }
-
-            return Err("Server startup timeout - check Console.app for detailed logs".to_string());
-        }
-
-        match tokio::time::timeout(tokio::time::Duration::from_millis(100), rx.recv()).await {
-            Ok(Some(event)) => {
-                match event {
-                    tauri_plugin_shell::process::CommandEvent::Stdout(line) => {
-                        let line_str = String::from_utf8_lossy(&line);
-                        println!("Server output: {}", line_str);
-                        let _ = app.emit("server-log", serde_json::json!({
-                            "stream": "stdout",
-                            "line": line_str.trim_end(),
-                        }));
-
-                        if line_str.contains("Uvicorn running") || line_str.contains("Application startup complete") {
-                            println!("Server is ready!");
-                            break;
-                        }
-                    }
-                    tauri_plugin_shell::process::CommandEvent::Stderr(line) => {
-                        let line_str = String::from_utf8_lossy(&line).to_string();
-                        eprintln!("Server: {}", line_str);
-                        let _ = app.emit("server-log", serde_json::json!({
-                            "stream": "stderr",
-                            "line": line_str.trim_end(),
-                        }));
-
-                        // Collect error lines for debugging
-                        if line_str.contains("ERROR") || line_str.contains("Error") || line_str.contains("Failed") {
-                            error_output.push(line_str.clone());
-                        }
-
-                        // Uvicorn logs to stderr, so check there too
-                        if line_str.contains("Uvicorn running") || line_str.contains("Application startup complete") {
-                            println!("Server is ready!");
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Ok(None) => {
-                // In dev mode, this is expected when using the placeholder binary
-                #[cfg(debug_assertions)]
-                {
-                    use std::net::TcpStream;
-                    eprintln!("Server process ended (dev mode placeholder detected)");
-
-                    // Check if a manually-started server is available
-                    if TcpStream::connect_timeout(
-                        &format!("127.0.0.1:{}", SERVER_PORT).parse().unwrap(),
-                        std::time::Duration::from_secs(1),
-                    ).is_ok() {
-                        // Clean up state
-                        let _ = state.child.lock().unwrap().take();
-                        let _ = state.server_pid.lock().unwrap().take();
-                        println!("Found manually-started server on port {}", SERVER_PORT);
-                        return Ok(format!("http://127.0.0.1:{}", SERVER_PORT));
-                    }
-
-                    eprintln!("");
-                    eprintln!("=================================================================");
-                    eprintln!("DEV MODE: No bundled server binary available");
-                    eprintln!("");
-                    eprintln!("Start the Python server in a separate terminal:");
-                    eprintln!("  bun run dev:server");
-                    eprintln!("=================================================================");
-                    eprintln!("");
-                    return Err("Dev mode: Start server manually with 'bun run dev:server'".to_string());
-                }
-
-                #[cfg(not(debug_assertions))]
-                {
-                    eprintln!("Server process ended unexpectedly during startup!");
-                    eprintln!("The server binary may have crashed or exited with an error.");
-                    eprintln!("Check Console.app logs for more details (search for 'voicebox')");
-                    return Err("Server process ended unexpectedly".to_string());
-                }
-            }
-            Err(_) => {
-                // Timeout on this recv, continue loop
-                continue;
-            }
-        }
-    }
-
-    // Spawn task to continue reading output and emit to frontend
-    let app_handle = app.clone();
-    tokio::spawn(async move {
-        while let Some(event) = rx.recv().await {
-            match event {
-                tauri_plugin_shell::process::CommandEvent::Stdout(line) => {
-                    let line_str = String::from_utf8_lossy(&line);
-                    println!("Server: {}", line_str);
-                    let _ = app_handle.emit("server-log", serde_json::json!({
-                        "stream": "stdout",
-                        "line": line_str.trim_end(),
-                    }));
-                }
-                tauri_plugin_shell::process::CommandEvent::Stderr(line) => {
-                    let line_str = String::from_utf8_lossy(&line);
-                    eprintln!("Server error: {}", line_str);
-                    let _ = app_handle.emit("server-log", serde_json::json!({
-                        "stream": "stderr",
-                        "line": line_str.trim_end(),
-                    }));
-                }
-                _ => {}
-            }
-        }
-    });
-
-    Ok(format!("http://127.0.0.1:{}", SERVER_PORT))
+    let _guard = state.lifecycle.lock().await;
+    launch_server(app, &state, remote, models_dir).await
 }
 
 #[command]
 async fn stop_server(state: State<'_, ServerState>) -> Result<(), String> {
-    let pid = state.server_pid.lock().unwrap().take();
-    let _child = state.child.lock().unwrap().take();
-    
-    if let Some(pid) = pid {
-        println!("stop_server: Stopping server with PID: {}", pid);
-        
-        #[cfg(unix)]
-        {
-            use std::process::Command;
-            // Kill process group with SIGTERM first
-            let _ = Command::new("kill")
-                .args(["-TERM", "--", &format!("-{}", pid)])
-                .output();
-            
-            // Brief wait then force kill
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            
-            let _ = Command::new("kill")
-                .args(["-9", "--", &format!("-{}", pid)])
-                .output();
-            let _ = Command::new("kill")
-                .args(["-9", &pid.to_string()])
-                .output();
-            
-            println!("stop_server: Process group kill completed");
-        }
-        
-        #[cfg(windows)]
-        {
-            // Send graceful shutdown via HTTP — the server's parent-pid watchdog
-            // will also handle cleanup if this app process exits.
-            println!("Sending graceful shutdown via HTTP...");
-            let client = reqwest::blocking::Client::builder()
-                .timeout(std::time::Duration::from_secs(2))
-                .build()
-                .unwrap();
-
-            let _ = client
-                .post(&format!("http://127.0.0.1:{}/shutdown", SERVER_PORT))
-                .send();
-
-            println!("Shutdown request sent (server watchdog will handle cleanup)");
-        }
-    }
-    
-    Ok(())
+    let _guard = state.lifecycle.lock().await;
+    stop_owned_server(&state)
 }
 
 #[command]
@@ -776,46 +280,21 @@ async fn restart_server(
     state: State<'_, ServerState>,
     models_dir: Option<String>,
 ) -> Result<String, String> {
-    println!("restart_server: stopping current server...");
-
-    // Update stored models_dir: empty string means reset to default, non-empty means set
-    if let Some(ref dir) = models_dir {
-        if dir.is_empty() {
-            *state.models_dir.lock().unwrap() = None;
-        } else {
-            *state.models_dir.lock().unwrap() = Some(dir.clone());
+    let _guard = state.lifecycle.lock().await;
+    stop_owned_server(&state)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while is_server_port_open() {
+        if std::time::Instant::now() >= deadline {
+            return Err("Server port was not released within 10 seconds".into());
         }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-
-    // Stop the current server
-    stop_server(state.clone()).await?;
-
-    // Wait for port to be released
-    println!("restart_server: waiting for port release...");
-    tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
-
-    // Start server again (will auto-detect GPU binary and use stored models_dir)
-    println!("restart_server: starting server...");
-    start_server(app, state.clone(), None, None).await
+    launch_server(app, &state, None, models_dir).await
 }
 
 #[command]
 fn set_keep_server_running(state: State<'_, ServerState>, keep_running: bool) {
-    println!("set_keep_server_running called with: {}", keep_running);
     *state.keep_running_on_close.lock().unwrap() = keep_running;
-}
-
-#[command]
-fn set_backend_override(
-    app: tauri::AppHandle,
-    state: State<'_, ServerState>,
-    backend: Option<String>,
-) {
-    println!("set_backend_override called with: {:?}", backend);
-    if let Ok(data_dir) = app.path().app_data_dir() {
-        write_persisted_backend_override(&data_dir, backend.as_deref());
-    }
-    *state.backend_override.lock().unwrap() = backend;
 }
 
 /// Identifier of the Voicebox app itself — used to short-circuit auto-paste
@@ -828,10 +307,6 @@ fn set_backend_override(
 /// id on macOS, lowercased exe basename on Windows/Linux.
 #[cfg(target_os = "macos")]
 const VOICEBOX_BUNDLE_ID: &str = "sh.voicebox.app";
-#[cfg(target_os = "windows")]
-const VOICEBOX_BUNDLE_ID: &str = "voicebox.exe";
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-const VOICEBOX_BUNDLE_ID: &str = "voicebox";
 
 /// Milliseconds to wait between activating the target app and firing the
 /// synthetic ⌘V, giving AppKit time to finish re-ordering windows and
@@ -852,6 +327,11 @@ fn check_accessibility_permission() -> bool {
 #[command]
 fn check_input_monitoring_permission() -> bool {
     input_monitoring::is_trusted()
+}
+
+#[command]
+fn request_input_monitoring_permission() -> bool {
+    input_monitoring::request()
 }
 
 /// Holds the lazily-spawned global hotkey monitor. The monitor is `None`
@@ -894,6 +374,9 @@ fn build_chord_bindings(
     let push_chord = build_chord("push-to-talk", push_to_talk)?;
     let toggle_chord = build_chord("toggle-to-talk", toggle_to_talk)?;
 
+    if push_chord == toggle_chord {
+        return Err("Push-to-talk and toggle-to-talk chords must be different".into());
+    }
     let mut bindings = Bindings::new();
     bindings.insert(ChordAction::PushToTalk, push_chord);
     bindings.insert(ChordAction::ToggleToTalk, toggle_chord);
@@ -905,12 +388,11 @@ fn build_chord_bindings(
 /// frontend invokes this both at startup (when `capture_settings.hotkey_enabled`
 /// is true) and from the settings toggle.
 ///
-/// On macOS this is the call that triggers the "Voicebox would like to receive
-/// keystrokes from any application" TCC prompt, since keytap's `Tap` creates
-/// the CGEventTap inside `HotkeyMonitor::spawn`.
+/// Requires existing Input Monitoring trust. The settings toggle explicitly
+/// invokes `request_input_monitoring_permission` when the user enables it.
 #[cfg(desktop)]
 #[command]
-fn enable_hotkey(
+async fn enable_hotkey(
     app: tauri::AppHandle,
     state: State<'_, HotkeyState>,
     push_to_talk: Vec<String>,
@@ -918,32 +400,22 @@ fn enable_hotkey(
 ) -> Result<(), String> {
     let bindings = build_chord_bindings(&push_to_talk, &toggle_to_talk)?;
 
-    // Fire the Input Monitoring TCC prompt explicitly from the user's
-    // toggle click, before keytap's Tap would do it implicitly via
-    // CGEventTap creation. Two reasons: (1) the prompt timing becomes
-    // deterministic — it appears in response to a click instead of as a
-    // mysterious side-effect of "the app started"; (2) on subsequent
-    // launches we can short-circuit the spawn entirely if the user
-    // revoked the grant, instead of relying on the tap silently failing.
-    // The call returns the current grant state; we ignore it because
-    // keytap surfaces its own error via stderr, and the settings UI
-    // polls `check_input_monitoring_permission` separately.
-    let _ = input_monitoring::request();
+    if !input_monitoring::is_trusted() {
+        return Err("Input Monitoring permission required for global shortcuts.".into());
+    }
 
     // The dictate pill webview must exist before the first chord fires so it
     // can subscribe to `dictate:start`. Build it here (idempotent — Tauri
     // returns the existing window when one with this label already exists).
     if app.get_webview_window(DICTATE_WINDOW_LABEL).is_none() {
-        if let Err(e) = build_dictate_window(&app) {
-            eprintln!("Failed to build dictate window: {}", e);
-        }
+        build_dictate_window(&app).map_err(|e| e.to_string())?;
     }
 
     let mut slot = state.monitor.lock().map_err(|e| e.to_string())?;
     match slot.as_mut() {
-        Some(monitor) => monitor.update_bindings(bindings),
+        Some(monitor) => monitor.update_bindings(bindings)?,
         None => {
-            *slot = Some(hotkey_monitor::HotkeyMonitor::spawn(app, bindings));
+            *slot = Some(hotkey_monitor::HotkeyMonitor::spawn(app, bindings)?);
         }
     }
     Ok(())
@@ -955,10 +427,10 @@ fn enable_hotkey(
 /// without re-prompting for Input Monitoring permission.
 #[cfg(desktop)]
 #[command]
-fn disable_hotkey(state: State<'_, HotkeyState>) -> Result<(), String> {
+async fn disable_hotkey(state: State<'_, HotkeyState>) -> Result<(), String> {
     let mut slot = state.monitor.lock().map_err(|e| e.to_string())?;
     if let Some(monitor) = slot.as_mut() {
-        monitor.update_bindings(hotkey_monitor::Bindings::new());
+        monitor.update_bindings(hotkey_monitor::Bindings::new())?;
     }
     Ok(())
 }
@@ -974,7 +446,7 @@ fn disable_hotkey(state: State<'_, HotkeyState>) -> Result<(), String> {
 /// dropping it from the chord.
 #[cfg(desktop)]
 #[command]
-fn update_chord_bindings(
+async fn update_chord_bindings(
     state: State<'_, HotkeyState>,
     push_to_talk: Vec<String>,
     toggle_to_talk: Vec<String>,
@@ -982,7 +454,7 @@ fn update_chord_bindings(
     let bindings = build_chord_bindings(&push_to_talk, &toggle_to_talk)?;
     let mut slot = state.monitor.lock().map_err(|e| e.to_string())?;
     if let Some(monitor) = slot.as_mut() {
-        monitor.update_bindings(bindings);
+        monitor.update_bindings(bindings)?;
     }
     Ok(())
 }
@@ -1000,11 +472,6 @@ fn open_accessibility_settings(app: tauri::AppHandle) -> Result<(), String> {
             .map_err(|e| format!("Failed to open Accessibility settings: {e}"))?;
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = app;
-        Err("Accessibility settings pane is only implemented on macOS".into())
-    }
 }
 
 /// Open the Privacy & Security → Input Monitoring pane in System Settings.
@@ -1020,11 +487,6 @@ fn open_input_monitoring_settings(app: tauri::AppHandle) -> Result<(), String> {
             .map_err(|e| format!("Failed to open Input Monitoring settings: {e}"))?;
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = app;
-        Err("Input Monitoring settings pane is only implemented on macOS".into())
-    }
 }
 
 /// Copy every completed dictation first, then optionally paste it into the
@@ -1036,7 +498,7 @@ async fn paste_final_text(
     focus: Option<focus_capture::FocusSnapshot>,
     allow_auto_paste: bool,
 ) -> Result<bool, String> {
-    clipboard::write_text(&text)?;
+    let clipboard_count = clipboard::write_text(&text)?;
     let Some(focus) = focus else { return Ok(false) };
     if !allow_auto_paste || focus.bundle_id.as_deref() == Some(VOICEBOX_BUNDLE_ID) {
         return Ok(false);
@@ -1049,135 +511,14 @@ async fn paste_final_text(
     }
     focus_capture::activate_pid(focus.pid)?;
     tokio::time::sleep(std::time::Duration::from_millis(POST_ACTIVATE_SETTLE_MS)).await;
+    if focus_capture::capture_focus()?.pid != focus.pid {
+        return Err("Focus changed. The transcript is on the clipboard.".into());
+    }
+    if clipboard::change_count()? != clipboard_count {
+        return Err("Clipboard changed. Copy the transcript from History.".into());
+    }
     synthetic_keys::send_paste()?;
     Ok(true)
-}
-
-/// Inspect the currently focused UI element. Returns the owning app's PID,
-/// bundle id, and AX role. Useful for sanity-checking the focus pipeline
-/// before committing to a paste.
-#[command]
-fn debug_capture_focus() -> Result<focus_capture::FocusSnapshot, String> {
-    focus_capture::capture_focus()
-}
-
-/// Full auto-paste rehearsal: snapshot the focus target now, sleep
-/// `drift_ms` so the user can deliberately switch to a different app
-/// (proving we don't paste into whichever window is frontmost when the
-/// transcribe finishes), then activate the captured PID, stage `text`,
-/// fire ⌘V, and restore the clipboard.
-#[command]
-async fn debug_focus_roundtrip(
-    text: String,
-    drift_ms: u64,
-    post_paste_delay_ms: u64,
-) -> Result<serde_json::Value, String> {
-    if !accessibility::is_trusted() {
-        return Err(
-            "Accessibility permission not granted. Open System Settings → Privacy & Security → Accessibility and enable Voicebox."
-                .into(),
-        );
-    }
-
-    let snapshot = focus_capture::capture_focus()?;
-
-    tokio::time::sleep(std::time::Duration::from_millis(drift_ms)).await;
-
-    focus_capture::activate_pid(snapshot.pid)?;
-    // Give AppKit a beat to process the activation before the synthetic
-    // Cmd+V arrives — without this the paste sometimes races ahead of the
-    // window-ordering animation and lands in the previous frontmost app.
-    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-
-    let clip = clipboard::save_clipboard()?;
-    let after_write = clipboard::write_text(&text)?;
-    synthetic_keys::send_paste()?;
-    tokio::time::sleep(std::time::Duration::from_millis(post_paste_delay_ms)).await;
-    let before_restore = clipboard::current_change_count()?;
-    clipboard::restore_clipboard(&clip)?;
-
-    Ok(serde_json::json!({
-        "focus": snapshot,
-        "change_count_after_write": after_write,
-        "change_count_before_restore": before_restore,
-        "clobbered_during_paste": before_restore != after_write,
-    }))
-}
-
-/// End-to-end smoke test for the auto-paste pipeline: save the user's
-/// clipboard, stage `text`, optionally wait `pre_paste_delay_ms` so the
-/// caller has time to focus the target app, synthesise ⌘V, wait
-/// `post_paste_delay_ms` for the target app to consume the event, and put
-/// the original clipboard back.
-///
-/// Short-circuits when Accessibility permission is missing — without it
-/// `CGEventPost` silently drops events, so running the full sequence
-/// would just clobber the clipboard with nothing to show for it.
-#[command]
-async fn debug_paste_text(
-    text: String,
-    pre_paste_delay_ms: u64,
-    post_paste_delay_ms: u64,
-) -> Result<serde_json::Value, String> {
-    if !accessibility::is_trusted() {
-        return Err(
-            "Accessibility permission not granted. Open System Settings → Privacy & Security → Accessibility and enable Voicebox, then try again."
-                .into(),
-        );
-    }
-
-    let snapshot = clipboard::save_clipboard()?;
-    let before = snapshot.change_count();
-    let after_write = clipboard::write_text(&text)?;
-
-    tokio::time::sleep(std::time::Duration::from_millis(pre_paste_delay_ms)).await;
-
-    synthetic_keys::send_paste()?;
-
-    tokio::time::sleep(std::time::Duration::from_millis(post_paste_delay_ms)).await;
-
-    let before_restore = clipboard::current_change_count()?;
-    clipboard::restore_clipboard(&snapshot)?;
-    let after_restore = clipboard::current_change_count()?;
-
-    Ok(serde_json::json!({
-        "change_count_before": before,
-        "change_count_after_write": after_write,
-        "change_count_before_restore": before_restore,
-        "change_count_after_restore": after_restore,
-        "clobbered_during_paste": before_restore != after_write,
-    }))
-}
-
-/// Manual smoke test for the clipboard snapshot/restore primitives used by
-/// the auto-paste pipeline. Stages `text` on the pasteboard, waits
-/// `hold_ms` so the caller can ⌘V into another app, then puts the original
-/// clipboard contents back. The return value reports the change-count deltas
-/// so the harness can verify no third party mutated the clipboard mid-paste.
-#[command]
-async fn debug_clipboard_roundtrip(
-    text: String,
-    hold_ms: u64,
-) -> Result<serde_json::Value, String> {
-    let snapshot = clipboard::save_clipboard()?;
-    let before = snapshot.change_count();
-    let item_count = snapshot.item_count();
-    let after_write = clipboard::write_text(&text)?;
-
-    tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
-
-    let before_restore = clipboard::current_change_count()?;
-    clipboard::restore_clipboard(&snapshot)?;
-    let after_restore = clipboard::current_change_count()?;
-
-    Ok(serde_json::json!({
-        "saved_items": item_count,
-        "change_count_before": before,
-        "change_count_after_write": after_write,
-        "change_count_before_restore": before_restore,
-        "change_count_after_restore": after_restore,
-        "clobbered_during_hold": before_restore != after_write,
-    }))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1186,26 +527,30 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .manage(ServerState {
             child: Mutex::new(None),
-            server_pid: Mutex::new(None),
+            lifecycle: tokio::sync::Mutex::new(()),
             keep_running_on_close: Mutex::new(false),
             models_dir: Mutex::new(None),
-            backend_override: Mutex::new(None),
+            remote: Mutex::new(false),
         })
         .setup(|app| {
             #[cfg(desktop)]
             {
-
                 // Menu-bar tray: closing the main window hides the app to
                 // the tray (no Dock icon) instead of quitting — server and
                 // global hotkey keep running, so dictation works without
                 // the window. Left click or "Open" restores the window.
                 {
                     use tauri::menu::{MenuBuilder, MenuItemBuilder};
-                    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+                    use tauri::tray::{
+                        MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
+                    };
 
                     let open_item = MenuItemBuilder::with_id("open", "Open Voicebox").build(app)?;
                     let quit_item = MenuItemBuilder::with_id("quit", "Quit Voicebox").build(app)?;
-                    let menu = MenuBuilder::new(app).item(&open_item).item(&quit_item).build()?;
+                    let menu = MenuBuilder::new(app)
+                        .item(&open_item)
+                        .item(&quit_item)
+                        .build()?;
 
                     TrayIconBuilder::with_id("voicebox-tray")
                         .icon(
@@ -1276,61 +621,6 @@ pub fn run() {
                 ensure_dictate_window(app.handle());
             }
 
-            // Hide title bar icon on Windows
-            #[cfg(windows)]
-            {
-                use windows::Win32::Foundation::HWND;
-                use windows::Win32::UI::WindowsAndMessaging::{SetClassLongPtrW, GCLP_HICON, GCLP_HICONSM};
-                
-                if let Some((_, window)) = app.webview_windows().iter().next() {
-                    if let Ok(hwnd) = window.hwnd() {
-                        let hwnd = HWND(hwnd.0);
-                        unsafe {
-                            // Set both small and regular icons to NULL to hide the title bar icon
-                            SetClassLongPtrW(hwnd, GCLP_HICON, 0);
-                            SetClassLongPtrW(hwnd, GCLP_HICONSM, 0);
-                        }
-                    }
-                }
-            }
-
-            // Enable microphone access on Linux (WebKitGTK denies getUserMedia by default)
-            #[cfg(target_os = "linux")]
-            {
-                use tauri::Manager;
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.with_webview(|webview| {
-                        use webkit2gtk::{WebViewExt, SettingsExt, PermissionRequestExt};
-                        use webkit2gtk::glib::ObjectExt;
-                        let wk_webview = webview.inner();
-
-                        // Enable media stream support in WebKitGTK settings
-                        if let Some(settings) = WebViewExt::settings(&wk_webview) {
-                            settings.set_enable_media_stream(true);
-                        }
-
-                        // Auto-grant UserMediaPermissionRequest (microphone access)
-                        // Only for trusted local origins (Tauri dev server or custom protocol)
-                        wk_webview.connect_permission_request(move |webview, request: &webkit2gtk::PermissionRequest| {
-                            if request.is::<webkit2gtk::UserMediaPermissionRequest>() {
-                                let uri = WebViewExt::uri(webview).unwrap_or_default();
-                                let is_trusted = uri.starts_with("tauri://")
-                                    || uri.starts_with("https://tauri.localhost")
-                                    || uri.starts_with("http://localhost")
-                                    || uri.starts_with("http://127.0.0.1");
-                                if is_trusted {
-                                    request.allow();
-                                    return true;
-                                }
-                                request.deny();
-                                return true;
-                            }
-                            false
-                        });
-                    });
-                }
-            }
-
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1338,13 +628,9 @@ pub fn run() {
             stop_server,
             restart_server,
             set_keep_server_running,
-            set_backend_override,
-            debug_clipboard_roundtrip,
-            debug_paste_text,
-            debug_capture_focus,
-            debug_focus_roundtrip,
             check_accessibility_permission,
             check_input_monitoring_permission,
+            request_input_monitoring_permission,
             open_accessibility_settings,
             open_input_monitoring_settings,
             paste_final_text,
@@ -1390,62 +676,14 @@ pub fn run() {
                 RunEvent::Exit => {
                     let state = app.state::<ServerState>();
                     let keep_running = *state.keep_running_on_close.lock().unwrap();
-                    let has_pid = state.server_pid.lock().unwrap().is_some();
-                    println!("RunEvent::Exit — keep_running={}, has_pid={}", keep_running, has_pid);
-
                     if keep_running {
-                        // Tell the server to disable its watchdog so it survives
-                        // after this process exits.
-                        println!("Keep server running: disabling watchdog...");
-
-                        // Write a sentinel file as a reliable fallback. On Windows
-                        // the HTTP request below can race with process exit, leaving
-                        // the watchdog unaware it should stay alive. The sentinel
-                        // file is checked during the watchdog grace period.
-                        let data_dir = app
-                            .path()
-                            .app_data_dir()
-                            .unwrap_or_default();
-                        let sentinel = data_dir.join(".keep-running");
-                        if let Err(e) = std::fs::write(&sentinel, b"1") {
-                            eprintln!("Failed to write keep-running sentinel: {}", e);
-                        } else {
-                            println!("Wrote keep-running sentinel to {:?}", sentinel);
-                        }
-
-                        let client = reqwest::blocking::Client::builder()
-                            .timeout(std::time::Duration::from_secs(2))
-                            .build()
-                            .unwrap();
-                        match client
-                            .post(&format!("http://127.0.0.1:{}/watchdog/disable", SERVER_PORT))
-                            .send()
-                        {
-                            Ok(resp) => println!("Watchdog disable response: {}", resp.status()),
-                            Err(e) => eprintln!("Failed to disable watchdog: {}", e),
-                        }
-                    } else {
-                        // Server will self-terminate via parent-pid watchdog when
-                        // this process exits. On Unix, also send SIGTERM for
-                        // immediate cleanup.
-                        println!("RunEvent::Exit - server will self-terminate via watchdog");
-
-                        #[cfg(unix)]
-                        {
-                            if let Some(pid) = state.server_pid.lock().unwrap().take() {
-                                use std::process::Command;
-                                let _ = Command::new("kill")
-                                    .args(["-TERM", "--", &format!("-{}", pid)])
-                                    .output();
-                                std::thread::sleep(std::time::Duration::from_millis(100));
-                                let _ = Command::new("kill")
-                                    .args(["-9", "--", &format!("-{}", pid)])
-                                    .output();
-                                let _ = Command::new("kill")
-                                    .args(["-9", &pid.to_string()])
-                                    .output();
+                        if let Some(child) = state.child.lock().unwrap().as_mut() {
+                            if let Err(error) = child.write(b"keep-running\n") {
+                                eprintln!("Could not keep server running: {error}");
                             }
                         }
+                    } else if let Err(error) = stop_owned_server(&state) {
+                        eprintln!("{error}");
                     }
                 }
                 RunEvent::ExitRequested { api, .. } => {
@@ -1460,4 +698,40 @@ pub fn run() {
 
 fn main() {
     run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_chord_bindings;
+
+    fn keys(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn rejects_identical_chords_in_different_order() {
+        assert!(build_chord_bindings(
+            &keys(&["MetaRight", "AltRight"]),
+            &keys(&["AltRight", "MetaRight"]),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rejects_empty_chords() {
+        assert!(build_chord_bindings(&[], &keys(&["Space"])).is_err());
+        assert!(build_chord_bindings(&keys(&["Space"]), &[]).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_keys() {
+        assert!(build_chord_bindings(&keys(&["Unknown"]), &keys(&["Space"])).is_err());
+    }
+
+    #[test]
+    fn accepts_distinct_valid_chords() {
+        assert!(
+            build_chord_bindings(&keys(&["MetaRight"]), &keys(&["MetaRight", "AltRight"]),).is_ok()
+        );
+    }
 }

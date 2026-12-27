@@ -3,15 +3,14 @@
 import asyncio
 import os
 import signal
+import tempfile
 from pathlib import Path
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter
 from fastapi.responses import FileResponse
-from sqlalchemy.orm import Session
 
 from .. import config, models
 from ..services import transcribe
-from ..database import get_db
 from ..utils.platform_detect import get_backend_type
 
 router = APIRouter()
@@ -46,7 +45,7 @@ async def shutdown():
 @router.post("/watchdog/disable")
 async def watchdog_disable():
     """Disable the parent process watchdog so the server keeps running."""
-    from backend.server import disable_watchdog
+    from ..watchdog import disable_watchdog
 
     disable_watchdog()
     return {"message": "Watchdog disabled"}
@@ -64,7 +63,7 @@ async def health():
         gpu_available=backend_type == "mlx",
         gpu_type="Metal (Apple Silicon via MLX)" if backend_type == "mlx" else None,
         backend_type=backend_type,
-        backend_variant="cpu",
+        backend_variant="mlx" if backend_type == "mlx" else "cpu",
     )
 
 
@@ -86,20 +85,15 @@ async def filesystem_health():
         writable = False
         error = None
         if exists:
-            probe = dir_path / ".voicebox_probe"
             try:
-                probe.write_text("ok")
-                probe.unlink()
+                with tempfile.TemporaryFile(dir=dir_path) as probe:
+                    probe.write(b"ok")
+                    probe.flush()
                 writable = True
             except PermissionError:
                 error = "Permission denied"
             except OSError as e:
                 error = str(e)
-            finally:
-                try:
-                    probe.unlink(missing_ok=True)
-                except Exception:
-                    pass
         else:
             error = "Directory does not exist"
 

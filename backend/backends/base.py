@@ -3,7 +3,8 @@ Shared cache and download-progress utilities for speech recognition.
 """
 
 import logging
-from contextlib import contextmanager
+import json
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Optional
 
@@ -15,60 +16,43 @@ from ..utils.tasks import get_task_manager
 logger = logging.getLogger(__name__)
 
 
-def is_model_cached(
-    hf_repo: str,
-    *,
-    weight_extensions: tuple[str, ...] = (".safetensors", ".bin"),
-    required_files: Optional[list[str]] = None,
-) -> bool:
-    """
-    Check if a HuggingFace model is fully cached locally.
+def cached_whisper_path(hf_repo: str) -> Path | None:
+    from huggingface_hub import try_to_load_from_cache
 
-    Args:
-        hf_repo: HuggingFace repo ID.
-        weight_extensions: File extensions that count as model weights.
-        required_files: If set, check that these specific filenames exist
-                        in snapshots instead of checking by extension.
-
-    Returns:
-        True if model is fully cached, False if missing or incomplete.
-    """
     try:
-        from huggingface_hub import constants as hf_constants
+        cached = try_to_load_from_cache(hf_repo, "config.json", revision="main")
+        if not isinstance(cached, str):
+            return None
+        snapshot = Path(cached).parent
 
-        repo_cache = Path(hf_constants.HF_HUB_CACHE) / ("models--" + hf_repo.replace("/", "--"))
+        def present(name):
+            path = snapshot / name
+            return path.is_file() and path.stat().st_size > 0
 
-        if not repo_cache.exists():
-            return False
+        if not all(present(name) for name in ("config.json", "preprocessor_config.json")):
+            return None
+        if not (present("tokenizer.json") or (present("merges.txt") and present("vocab.json"))):
+            return None
+        index = snapshot / "model.safetensors.index.json"
+        if index.exists():
+            data = json.loads(index.read_text())
+            weight_map = data.get("weight_map") if isinstance(data, dict) else None
+            if not isinstance(weight_map, dict) or not weight_map:
+                return None
+            for name in weight_map.values():
+                if (not isinstance(name, str) or Path(name).name != name
+                        or not name.endswith(".safetensors") or not present(name)):
+                    return None
+        elif not any(present(path.name) for ext in ("*.safetensors", "*.npz")
+                     for path in snapshot.glob(ext)):
+            return None
+        return snapshot
+    except (OSError, ValueError):
+        return None
 
-        # Incomplete blobs mean a download is still in progress
-        blobs_dir = repo_cache / "blobs"
-        if blobs_dir.exists() and any(blobs_dir.glob("*.incomplete")):
-            logger.debug(f"Found .incomplete files for {hf_repo}")
-            return False
 
-        snapshots_dir = repo_cache / "snapshots"
-        if not snapshots_dir.exists():
-            return False
-
-        if required_files:
-            # Check that every required filename exists somewhere in snapshots
-            for fname in required_files:
-                if not any(snapshots_dir.rglob(fname)):
-                    return False
-            return True
-
-        # Check that at least one weight file exists
-        for ext in weight_extensions:
-            if any(snapshots_dir.rglob(f"*{ext}")):
-                return True
-
-        logger.debug(f"No model weights found for {hf_repo}")
-        return False
-
-    except Exception as e:
-        logger.warning(f"Error checking cache for {hf_repo}: {e}")
-        return False
+def is_model_cached(hf_repo: str) -> bool:
+    return cached_whisper_path(hf_repo) is not None
 
 
 class DownloadCancelled(RuntimeError):
@@ -82,26 +66,7 @@ def model_load_progress(
     filter_non_downloads: Optional[bool] = None,
     download_task=None,
 ):
-    """
-    Context manager for model loading with HF download progress tracking.
-
-    Handles the tqdm patching, progress_manager/task_manager lifecycle,
-    and error reporting that every backend duplicates.
-
-    Args:
-        model_name: Progress tracking key (e.g. "whisper-base").
-        is_cached: Whether the model is already downloaded.
-        filter_non_downloads: Whether to filter non-download tqdm bars.
-                              Defaults to `is_cached`.
-
-    Yields:
-        A cancellation checker for callers to invoke before creating native handles.
-        The caller loads the model inside the block; tqdm is restored on exit.
-
-    Usage:
-        with model_load_progress("qwen-tts-1.7B", is_cached) as ctx:
-            self.model = SomeModel.from_pretrained(...)
-    """
+    """Track model download progress and yield a cancellation checker."""
     if filter_non_downloads is None:
         filter_non_downloads = is_cached
 
@@ -124,33 +89,24 @@ def model_load_progress(
 
     tracker = HFProgressTracker(progress_callback, filter_non_downloads=filter_non_downloads)
 
-    tracker_context = tracker.patch_download()
-    tracker_context.__enter__()
-
-    if not is_cached:
-        progress_manager.update_progress(
-            model_name=model_name,
-            current=0,
-            total=0,
-            filename="Connecting to HuggingFace...",
-            status="downloading",
-        )
-
-    try:
-        check_cancelled()
-        yield check_cancelled
-        check_cancelled()
-    except DownloadCancelled:
-        raise
-    except Exception as e:
-        # Report error to both managers
-        progress_manager.mark_error(model_name, str(e))
-        task_manager.error_download(model_name, str(e), download_task)
-        raise
-    else:
-        # Only mark complete if we were tracking a download
+    with tracker.patch_download() if not is_cached else nullcontext():
         if not is_cached:
-            progress_manager.mark_complete(model_name)
-            task_manager.complete_download(model_name, download_task)
-    finally:
-        tracker_context.__exit__(None, None, None)
+            progress_manager.update_progress(
+                model_name=model_name, current=0, total=0,
+                filename="Connecting to HuggingFace...", status="downloading",
+            )
+        try:
+            check_cancelled()
+            yield check_cancelled
+            check_cancelled()
+        except DownloadCancelled:
+            raise
+        except Exception as e:
+            check_cancelled()
+            progress_manager.mark_error(model_name, str(e))
+            task_manager.error_download(model_name, str(e), download_task)
+            raise
+        else:
+            if not is_cached or download_task is not None:
+                progress_manager.mark_complete(model_name)
+                task_manager.complete_download(model_name, download_task)

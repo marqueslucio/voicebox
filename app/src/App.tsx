@@ -1,21 +1,14 @@
 import { DictationApp } from '@/components/DictationApp';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import voiceboxLogo from '@/assets/voicebox-logo.png';
 import { DictateWindow } from '@/components/DictateWindow/DictateWindow';
-import ShinyText from '@/components/ShinyText';
 import { TitleBarDragRegion } from '@/components/TitleBarDragRegion';
 import { useThemeSync } from '@/hooks/useThemeSync';
 import { TOP_SAFE_AREA_PADDING } from '@/lib/constants/ui';
-import { useChordSync } from '@/lib/hooks/useChordSync';
 import { queryClient } from '@/lib/queryClient';
 import { cn } from '@/lib/utils/cn';
 import { usePlatform } from '@/platform/PlatformContext';
-import { useLogStore } from '@/stores/logStore';
-import {
-  getDefaultServerUrl,
-  isLoopbackVoiceboxServerUrl,
-  useServerStore,
-} from '@/stores/serverStore';
+import { useServerStore } from '@/stores/serverStore';
 
 function isDictateView(): boolean {
   if (typeof window === 'undefined') return false;
@@ -26,8 +19,6 @@ export function notifyServerReady(markReady: () => void): void {
   queryClient.invalidateQueries();
   markReady();
 }
-
-const LOADING_MESSAGES = ['Starting local transcription…'];
 
 function App() {
   useThemeSync();
@@ -46,121 +37,23 @@ function MainApp() {
   const platform = usePlatform();
   const [serverReady, setServerReady] = useState(false);
   const [startupError, setStartupError] = useState<string | null>(null);
-  const [loadingMessageIndex, setLoadingMessageIndex] = useState(0);
-  const serverStartingRef = useRef(false);
-
-  // Automatically check for app updates on startup and show toast notifications
-
-  // Replay the saved chord into the Rust hotkey listener every time
-  // capture_settings resolves or the user edits the chord.
-
-  // A real quit always stops this app's transcription server.
   useEffect(() => {
-    if (platform.metadata.isTauri) {
-      platform.lifecycle.setKeepServerRunning(false).catch((error) => {
-        console.error('Failed to sync initial setting to Rust:', error);
-      });
-    }
-    // Empty dependency array - platform is stable from context, only run once
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [platform.metadata.isTauri, platform.lifecycle]);
-
-  // Setup lifecycle callbacks
-  useEffect(() => {
-    platform.lifecycle.onServerReady = () => {
-      notifyServerReady(() => setServerReady(true));
-    };
-    // Empty dependency array - platform is stable from context, only run once
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [platform.lifecycle]);
-
-  // Subscribe to server logs
-  useEffect(() => {
-    const unsubscribe = platform.lifecycle.subscribeToServerLogs((entry) => {
-      useLogStore.getState().addEntry(entry);
-    });
-    return unsubscribe;
-  }, [platform.lifecycle]);
-
-  // Setup window close handler and auto-start server when running in Tauri (production only)
-  useEffect(() => {
-    if (!platform.metadata.isTauri) {
-      const serverUrl = getDefaultServerUrl();
-      const currentServerUrl = useServerStore.getState().serverUrl;
-      if (currentServerUrl !== serverUrl && isLoopbackVoiceboxServerUrl(currentServerUrl)) {
-        useServerStore.getState().setServerUrl(serverUrl);
-      }
-      setServerReady(true); // Web assumes server is running
+    if (!platform.metadata.isTauri || !import.meta.env.PROD) {
+      setServerReady(true);
       return;
     }
-
-    // Setup window close handler to check setting and stop server if needed
-    // This works in both dev and prod, but will only stop server if it was started by the app
-    platform.lifecycle.setupWindowCloseHandler().catch((error) => {
-      console.error('Failed to setup window close handler:', error);
-    });
-
-    // Only auto-start server in production mode
-    // In dev mode, user runs server separately
-    if (!import.meta.env?.PROD) {
-      console.log('Dev mode: Skipping auto-start of server (run it separately)');
-      setServerReady(true); // Mark as ready so UI doesn't show loading screen
-      // Mark that server was not started by app (so we don't try to stop it on close)
-      window.__voiceboxServerStartedByApp = false;
-      return;
-    }
-
-    // Auto-start server in production
-    if (serverStartingRef.current) {
-      return;
-    }
-
-    serverStartingRef.current = true;
-    const isRemote = false;
-    const customModelsDir = useServerStore.getState().customModelsDir;
-    console.log(`Production mode: Starting bundled server... (remote: ${isRemote})`);
-
-    platform.lifecycle
-      .startServer(isRemote, customModelsDir)
+    let ignore = false;
+    platform.lifecycle.startServer(false, useServerStore.getState().customModelsDir)
       .then((serverUrl) => {
-        console.log('Server is ready at:', serverUrl);
-        // Update the server URL in the store with the dynamically assigned port
+        if (ignore) return;
         useServerStore.getState().setServerUrl(serverUrl);
         notifyServerReady(() => setServerReady(true));
-        // Mark that we started the server (so we know to stop it on close)
-        window.__voiceboxServerStartedByApp = true;
       })
       .catch((error) => {
-        console.error('Failed to auto-start server:', error);
-        serverStartingRef.current = false;
-        window.__voiceboxServerStartedByApp = false;
-
-        const msg = error instanceof Error ? error.message : String(error);
-        setStartupError(msg);
+        if (!ignore) setStartupError(error instanceof Error ? error.message : String(error));
       });
-
-    // Cleanup: stop server on actual unmount (not StrictMode remount)
-    // Note: Window close is handled separately in Tauri Rust code
-    return () => {
-      // Window close event handles server shutdown based on setting
-      serverStartingRef.current = false;
-    };
-    // Empty dependency array - platform is stable from context, only run once
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    return () => { ignore = true; };
   }, [platform.metadata.isTauri, platform.lifecycle]);
-
-  // Cycle through loading messages every 3 seconds
-  useEffect(() => {
-    if (!platform.metadata.isTauri || serverReady) {
-      return;
-    }
-
-    const interval = setInterval(() => {
-      setLoadingMessageIndex((prev) => (prev + 1) % LOADING_MESSAGES.length);
-    }, 3000);
-
-    return () => clearInterval(interval);
-  }, [serverReady, platform.metadata.isTauri]);
 
   // Show loading screen while server is starting in Tauri
   if (platform.metadata.isTauri && !serverReady) {
@@ -192,8 +85,6 @@ function MainApp() {
                 className="mt-2 px-4 py-2 text-sm rounded-md bg-primary text-primary-foreground hover:bg-primary/90 transition-colors"
                 onClick={() => {
                   setStartupError(null);
-                  serverStartingRef.current = false;
-                  // Trigger a re-mount of the effect by toggling state
                   window.location.reload();
                 }}
               >
@@ -202,13 +93,9 @@ function MainApp() {
             </div>
           ) : (
             <div className="animate-fade-in-delayed">
-              <ShinyText
-                text={LOADING_MESSAGES[loadingMessageIndex]}
-                className="text-lg font-medium text-muted-foreground"
-                speed={2}
-                color="hsl(var(--muted-foreground))"
-                shineColor="hsl(var(--foreground))"
-              />
+              <span className="shiny-text inline-block text-lg font-medium text-muted-foreground">
+                Starting local transcription…
+              </span>
             </div>
           )}
         </div>
@@ -216,11 +103,6 @@ function MainApp() {
     );
   }
 
-  return <ServerReadyApp />;
-}
-
-function ServerReadyApp() {
-  useChordSync();
   return <DictationApp />;
 }
 
