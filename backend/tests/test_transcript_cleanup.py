@@ -8,7 +8,9 @@ original algorithm handled and the multi-word / CJK / emoji loops the
 character-level pass added.
 """
 
-from backend.services.transcript_cleanup import collapse_repetitive_artifacts
+import pytest
+
+from backend.services.transcript_cleanup import collapse_repetitive_artifacts, remove_german_fillers
 
 
 # ── single-word loops (word-level pass) ─────────────────────────────────
@@ -143,3 +145,30 @@ def test_leading_and_trailing_whitespace_stripped_after_collapse():
     loop = "loop-phrase " * 7
     raw = loop
     assert collapse_repetitive_artifacts(raw) == ""
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("Äh, ich komme.", "Ich komme."),
+    ("Äh, geht’s dir gut?", "Geht’s dir gut?"),
+    ("Äh, gibt's Kaffee?", "Gibt's Kaffee?"),
+    ("Äh, a\u0308ndert sich etwas?", "A\u0308ndert sich etwas?"),
+    ("Äh, iPhone und iPad sind da.", "iPhone und iPad sind da."),
+    ("Äh, iPhone, äh, und iPad sind da.", "iPhone und iPad sind da."),
+    ("Äh, info@example.com ist meine Adresse.", "info@example.com ist meine Adresse."),
+    ("Ich, Ääähm,  komme.", "Ich komme."),
+    ("Ich komme, äh.", "Ich komme."),
+    ("Ich komme äh?", "Ich komme?"),
+    ("Ich komme. Äh, du bleibst.", "Ich komme. Du bleibst."),
+    ("Ich komme äh. Ähm… du bleibst.", "Ich komme. Du bleibst."),
+    ("Ich äh, ÄHM, A\u0308hhhmm komme.", "Ich komme."),
+    (" \nÄh… Ähm, äh!\n ", ""),
+    ("Ähre, eh, hm, um, nein, nein, nein.", "Ähre, eh, hm, um, nein, nein, nein."),
+    ("äh-Code, Code-Ähm und äh‑Wort.", "äh-Code, Code-Ähm und äh‑Wort."),
+    ("Sie sagt „Ein äh im Satz“, äh, und 'äh' bleibt.", "Sie sagt „Ein äh im Satz“ und 'äh' bleibt."),
+    ("«Ähm» und »äh« und \"ein äh im Satz\".", "«Ähm» und »äh« und \"ein äh im Satz\"."),
+    ("Er sagte: 'Das war's, äh, wirklich.'", "Er sagte: 'Das war's, äh, wirklich.'"),
+    ("‘Wie geht’s äh heute?’", "‘Wie geht’s äh heute?’"),
+    ("  foo.äh.com  ", "  foo.äh.com  "),
+])
+def test_removes_only_standalone_unquoted_german_fillers(raw, expected):
+    assert remove_german_fillers(raw) == expected
