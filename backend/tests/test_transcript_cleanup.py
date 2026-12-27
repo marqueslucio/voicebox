@@ -149,6 +149,9 @@ def test_leading_and_trailing_whitespace_stripped_after_collapse():
 
 @pytest.mark.parametrize(("raw", "expected"), [
     ("Äh, ich komme.", "Ich komme."),
+    ("Äh, geht’s dir gut?", "Geht’s dir gut?"),
+    ("Äh, gibt's Kaffee?", "Gibt's Kaffee?"),
+    ("Äh, a\u0308ndert sich etwas?", "A\u0308ndert sich etwas?"),
     ("Äh, iPhone und iPad sind da.", "iPhone und iPad sind da."),
     ("Äh, iPhone, äh, und iPad sind da.", "iPhone und iPad sind da."),
     ("Äh, info@example.com ist meine Adresse.", "info@example.com ist meine Adresse."),

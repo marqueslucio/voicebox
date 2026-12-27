@@ -1,6 +1,7 @@
 """Remove STT artifacts and spoken fillers from transcripts."""
 
 import re
+import unicodedata
 
 
 _FILLER_WORD = r"(?:ä|a\u0308)+h+m*"
@@ -19,8 +20,9 @@ _SENTENCE_END = (".", "!", "?", "…", "\n", "\r")
 def _capitalize_initial_word(text: str) -> str:
     words = text.split(maxsplit=1)
     if words:
-        first = words[0].rstrip(",.;:!?…")
-        if first.isalpha() and first.islower():
+        first = unicodedata.normalize("NFC", words[0].rstrip(",.;:!?…"))
+        word_parts = first.replace("’", "'").split("'")
+        if first.islower() and all(part.isalpha() for part in word_parts):
             return text[:1].upper() + text[1:]
     return text
 
