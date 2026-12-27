@@ -6,25 +6,18 @@ import numpy as np
 import soundfile as sf
 import audioread
 import soxr
-from typing import Tuple
+from contextlib import suppress
+from pathlib import Path
+import os
+
+STT_SAMPLE_RATE = 16000
 
 
 def load_audio(
     path: str,
-    sample_rate: int = 24000,
+    sample_rate: int | None = 24000,
     mono: bool = True,
-) -> Tuple[np.ndarray, int]:
-    """
-    Load audio file with normalization.
-    
-    Args:
-        path: Path to audio file
-        sample_rate: Target sample rate
-        mono: Convert to mono
-        
-    Returns:
-        Tuple of (audio_array, sample_rate)
-    """
+) -> tuple[np.ndarray, int]:
     try:
         try:
             audio, sr = sf.read(path, dtype="float32", always_2d=True)
@@ -41,11 +34,17 @@ def load_audio(
             audio = audio[0]
         elif mono:
             audio = audio.mean(axis=0)
-        if sr != sample_rate:
-            audio = soxr.resample(audio.T, sr, sample_rate, quality="HQ").T
-        return np.ascontiguousarray(audio, dtype=np.float32), sample_rate
+        target = sample_rate if sample_rate is not None else sr
+        return resample(audio, sr, target), target
     except Exception as exc:
         raise ValueError(f"Could not decode audio: {exc}") from exc
+
+
+def resample(audio: np.ndarray, source_rate: int, sample_rate: int) -> np.ndarray:
+    """Convert audio to contiguous float32 samples at the target rate."""
+    if source_rate != sample_rate:
+        audio = soxr.resample(audio.T, source_rate, sample_rate, quality="HQ").T
+    return np.ascontiguousarray(audio, dtype=np.float32)
 
 
 def trim_trailing_silence(audio: np.ndarray) -> np.ndarray:
@@ -64,42 +63,13 @@ def save_audio(
     path: str,
     sample_rate: int = 24000,
 ) -> None:
-    """
-    Save audio file with atomic write and error handling.
-
-    Writes to a temporary file first, then atomically renames to the
-    target path.  This prevents corrupted/partial WAV files if the
-    process is interrupted mid-write.
-
-    Args:
-        audio: Audio array
-        path: Output path
-        sample_rate: Sample rate
-
-    Raises:
-        OSError: If file cannot be written
-    """
-    from pathlib import Path
-    import os
-
-    temp_path = f"{path}.tmp"
+    """Save a WAV atomically."""
+    temp_path = Path(f"{path}.tmp")
     try:
-        # Ensure parent directory exists
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-
-        # Write to temporary file first (explicit format since .tmp
-        # extension is not recognised by soundfile)
-        sf.write(temp_path, audio, sample_rate, format='WAV')
-
-        # Atomic rename to final path
+        temp_path.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(temp_path, audio, sample_rate, format="WAV")
         os.replace(temp_path, path)
-
-    except Exception as e:
-        # Clean up temp file on failure
-        try:
-            if Path(temp_path).exists():
-                Path(temp_path).unlink()
-        except Exception:
-            pass  # Best effort cleanup
-
-        raise OSError(f"Failed to save audio to {path}: {e}") from e
+    except Exception as exc:
+        with suppress(OSError):
+            temp_path.unlink(missing_ok=True)
+        raise OSError(f"Failed to save audio to {path}: {exc}") from exc

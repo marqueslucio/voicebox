@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { compensateInputRamp } from './audio';
+import { audioBufferToWav, compensateInputRamp } from './audio';
 
 const SR = 48000;
 
@@ -111,4 +111,26 @@ describe('compensateInputRamp', () => {
     expect(compensateInputRamp(buf)).toBe(true);
     expect(buf.getChannelData(1)).toEqual(buf.getChannelData(0));
   });
+});
+
+test('writes clipped, interleaved stereo PCM in a RIFF container', async () => {
+  const channels = [new Float32Array([-2, 0.5]), new Float32Array([1, -0.5])];
+  const blob = audioBufferToWav({
+    numberOfChannels: 2,
+    sampleRate: SR,
+    length: 2,
+    getChannelData: (channel) => channels[channel],
+  });
+  const bytes = await blob.arrayBuffer();
+  const header = new DataView(bytes);
+  expect(blob.type).toBe('audio/wav');
+  expect(bytes.byteLength).toBe(52);
+  expect(new TextDecoder().decode(bytes.slice(0, 4))).toBe('RIFF');
+  expect(header.getUint32(4, true)).toBe(44);
+  expect(header.getUint16(22, true)).toBe(2);
+  expect(header.getUint32(24, true)).toBe(SR);
+  expect(header.getUint32(40, true)).toBe(8);
+  expect([44, 46, 48, 50].map((offset) => header.getInt16(offset, true))).toEqual([
+    -32768, 32767, 16383, -16384,
+  ]);
 });

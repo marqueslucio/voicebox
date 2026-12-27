@@ -8,37 +8,19 @@ async function decodeToBuffer(audioBlob: Blob): Promise<AudioBuffer> {
   }
 }
 
-/**
- * Same as `convertToWav`, but for audio that came off the microphone — it
- * additionally lifts a ramped-up recording start (see
- * `compensateInputRamp`). Uploaded files must not go through here: a
- * deliberate fade-in is exactly the shape the compensation looks for.
- */
+/** Lift a ramped microphone start before writing PCM. */
 export async function convertRecordingToWav(recording: Blob): Promise<Blob> {
   const buffer = await decodeToBuffer(recording);
   compensateInputRamp(buffer);
   return audioBufferToWav(buffer);
 }
 
-/**
- * Convert AudioBuffer to WAV blob.
- */
-function audioBufferToWav(buffer: AudioBuffer): Blob {
-  const numberOfChannels = buffer.numberOfChannels;
-  const sampleRate = buffer.sampleRate;
-  const format = 1; // PCM
-  const bitDepth = 16;
-
-  const bytesPerSample = bitDepth / 8;
-  const blockAlign = numberOfChannels * bytesPerSample;
-
-  // Interleave channels
-  const interleaved = interleaveChannels(buffer);
-
-  // Create WAV file
-  const dataLength = interleaved.length * bytesPerSample;
-  const buffer2 = new ArrayBuffer(44 + dataLength);
-  const view = new DataView(buffer2);
+export function audioBufferToWav(buffer: RampBuffer & Pick<AudioBuffer, 'length'>): Blob {
+  const { numberOfChannels, sampleRate, length } = buffer;
+  const blockAlign = numberOfChannels * 2;
+  const dataLength = length * blockAlign;
+  const wav = new ArrayBuffer(44 + dataLength);
+  const view = new DataView(wav);
 
   // Write WAV header
   writeString(view, 0, 'RIFF');
@@ -46,55 +28,30 @@ function audioBufferToWav(buffer: AudioBuffer): Blob {
   writeString(view, 8, 'WAVE');
   writeString(view, 12, 'fmt ');
   view.setUint32(16, 16, true); // fmt chunk size
-  view.setUint16(20, format, true); // audio format (PCM)
+  view.setUint16(20, 1, true); // audio format (PCM)
   view.setUint16(22, numberOfChannels, true);
   view.setUint32(24, sampleRate, true);
   view.setUint32(28, sampleRate * blockAlign, true); // byte rate
   view.setUint16(32, blockAlign, true);
-  view.setUint16(34, bitDepth, true);
+  view.setUint16(34, 16, true);
   writeString(view, 36, 'data');
   view.setUint32(40, dataLength, true);
 
-  // Write audio data
-  floatTo16BitPCM(view, 44, interleaved);
-
-  return new Blob([buffer2], { type: 'audio/wav' });
-}
-
-/**
- * Interleave multiple channels into a single array.
- */
-function interleaveChannels(buffer: AudioBuffer): Float32Array {
-  const numberOfChannels = buffer.numberOfChannels;
-  const length = buffer.length;
-  const interleaved = new Float32Array(length * numberOfChannels);
-
+  // Write interleaved PCM straight into the final buffer.
   for (let channel = 0; channel < numberOfChannels; channel++) {
-    const channelData = buffer.getChannelData(channel);
-    for (let i = 0; i < length; i++) {
-      interleaved[i * numberOfChannels + channel] = channelData[i];
+    const samples = buffer.getChannelData(channel);
+    let offset = 44 + channel * 2;
+    for (let i = 0; i < length; i++, offset += blockAlign) {
+      const sample = Math.max(-1, Math.min(1, samples[i]));
+      view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
     }
   }
-
-  return interleaved;
+  return new Blob([wav], { type: 'audio/wav' });
 }
 
-/**
- * Write string to DataView.
- */
 function writeString(view: DataView, offset: number, string: string): void {
   for (let i = 0; i < string.length; i++) {
     view.setUint8(offset + i, string.charCodeAt(i));
-  }
-}
-
-/**
- * Convert float32 audio data to 16-bit PCM.
- */
-function floatTo16BitPCM(view: DataView, offset: number, input: Float32Array): void {
-  for (let i = 0; i < input.length; i++, offset += 2) {
-    const s = Math.max(-1, Math.min(1, input[i]));
-    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
   }
 }
 
@@ -164,9 +121,7 @@ function frameRms(samples: Float32Array, frameSize: number): Float32Array {
 }
 
 function percentile(levels: Float32Array, p: number): number {
-  if (levels.length === 0) return 0;
-  const sorted = Float32Array.from(levels).sort();
-  return sorted[Math.round((sorted.length - 1) * p)];
+  return levels[Math.round((levels.length - 1) * p)];
 }
 
 function planRampCorrection(samples: Float32Array, sampleRate: number): RampCorrection | null {
@@ -176,7 +131,7 @@ function planRampCorrection(samples: Float32Array, sampleRate: number): RampCorr
 
   // The recording's own speech level is the reference — an absolute
   // threshold would misjudge both a quiet room and a hot input.
-  const speechLevel = percentile(levels, 0.9);
+  const speechLevel = percentile(levels.slice().sort(), 0.9);
   if (speechLevel < MIN_SPEECH_RMS) return null;
 
   const settled = speechLevel * SETTLED_RATIO;
@@ -199,7 +154,7 @@ function planRampCorrection(samples: Float32Array, sampleRate: number): RampCorr
   // Attenuated speech still swings between syllables and pauses; converter
   // noise in front of a silent start does not. That spread is what tells a
   // lost sentence apart from a user who hadn't started talking yet.
-  const head = levels.subarray(0, rampFrames);
+  const head = levels.slice(0, rampFrames).sort();
   const headPeak = percentile(head, 0.9);
   const headFloor = percentile(head, 0.1);
   if (headPeak <= 0 || headPeak < headFloor * MIN_HEAD_MODULATION) return null;

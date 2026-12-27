@@ -6,13 +6,13 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
-from .. import config, models
-from ..backends import check_model_cached, get_stt_model_configs
+from .. import models
+from ..backends import MODELS_BY_SIZE, check_model_cached
 from ..database import Capture as DBCapture, get_db
 from ..services import captures as captures_service
 from ..services import settings as settings_service
-from ..services.retention import audio_available
-from ..services.transcribe import resolve_transcription_settings
+from ..services.retention import available_audio_path
+from ..services.settings import resolve_transcription_settings
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +33,7 @@ async def create_capture_endpoint(
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
 
     saved = settings_service.get_capture_settings(db)
+    allow_auto_paste = bool(saved.allow_auto_paste)
     resolved_stt, resolved_language = resolve_transcription_settings(stt_model, language, db, saved=saved)
 
     try:
@@ -50,10 +51,14 @@ async def create_capture_endpoint(
         logger.exception("Failed to create capture")
         raise HTTPException(status_code=500, detail=str(e))
 
+    if allow_auto_paste:
+        db.refresh(saved, attribute_names=["allow_auto_paste"])
+        allow_auto_paste = bool(saved.allow_auto_paste)
+
     return models.CaptureCreateResponse(
         **capture.model_dump(),
         auto_refine=False,
-        allow_auto_paste=bool(saved.allow_auto_paste),
+        allow_auto_paste=allow_auto_paste,
     )
 
 
@@ -87,10 +92,8 @@ async def get_capture_audio_endpoint(capture_id: str, db: Session = Depends(get_
     if not row:
         raise HTTPException(status_code=404, detail="Capture not found")
 
-    if not audio_available(row.audio_path):
-        raise HTTPException(status_code=404, detail="Audio file not found")
-    audio_path = config.resolve_storage_path(row.audio_path)
-    if audio_path is None or not audio_path.exists():
+    audio_path = available_audio_path(row.audio_path)
+    if audio_path is None:
         raise HTTPException(status_code=404, detail="Audio file not found")
 
     return FileResponse(
@@ -114,22 +117,10 @@ async def delete_capture_endpoint(capture_id: str, db: Session = Depends(get_db)
 
 @router.get("/capture/readiness", response_model=models.CaptureReadinessResponse)
 async def capture_readiness_endpoint(db: Session = Depends(get_db)):
-    """Whether the selected STT model is downloaded.
-
-    The frontend gates the global hotkey on this — pressing the chord with
-    a missing model would otherwise produce a stuck "transcribing" pill that
-    waits forever for a download to finish. Checks on-disk cache, not RAM
-    load, so the answer survives backend restarts.
-    """
+    """Gate the global hotkey on the selected model being available on disk."""
     saved = settings_service.get_capture_settings(db)
-
-    stt_cfg = next(
-        (c for c in get_stt_model_configs() if c.model_size == saved.stt_model),
-        None,
-    )
+    stt_cfg = MODELS_BY_SIZE.get(saved.stt_model)
     if stt_cfg is None:
-        # Should be impossible — both fields are pattern-validated against
-        # known sizes — but bail loudly rather than return half a response.
         raise HTTPException(
             status_code=500,
             detail=f"No model config for stt={saved.stt_model}",

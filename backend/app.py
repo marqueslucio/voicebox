@@ -10,7 +10,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from . import __version__, database
 from .routes import register_routers
-from .services import retention, transcribe
+from .backends import get_stt_backend
+from .services import retention
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -28,7 +29,7 @@ async def lifespan(app: FastAPI):
     finally:
         stop.set()
         await task
-        transcribe.unload_whisper_model()
+        await get_stt_backend().unload_model()
 
 
 def _configure_cors(application: FastAPI) -> None:

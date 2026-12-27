@@ -32,3 +32,18 @@ def test_tail_matches_librosa_reference():
         np.testing.assert_array_equal(trim_trailing_silence(audio), audio[:end])
     silent = np.zeros(3000, dtype=np.float32)
     np.testing.assert_array_equal(trim_trailing_silence(silent), silent)
+
+
+def test_upload_stt_samples_and_duration_match_separate_decodes(tmp_path):
+    from backend.routes.transcription import _prepare_transcription
+
+    path = tmp_path / "input.wav"
+    rate = 44100
+    t = np.arange(rate // 10 + 3) / rate
+    audio = np.column_stack((np.sin(t * 700), np.sin(t * 300)))
+    sf.write(path, audio, rate)
+    expected, _ = load_audio(str(path), 16000)
+    duration, duration_rate = load_audio(str(path), 24000)
+    actual, seconds = _prepare_transcription(str(path))
+    np.testing.assert_array_equal(actual, expected)
+    assert seconds == len(duration) / duration_rate

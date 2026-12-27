@@ -1,12 +1,14 @@
-"""One active STT model, with inference and model switching serialized."""
+"""One worker owns the active recognizer and serializes its operations."""
 
 import asyncio
-import gc
-import threading
+import shutil
+from concurrent.futures import ThreadPoolExecutor
 
-from ..utils.platform_detect import get_backend_type
-from . import WHISPER_HF_REPOS
-from .base import DownloadCancelled, is_model_cached
+import numpy as np
+
+from ..utils.audio import STT_SAMPLE_RATE, load_audio
+from . import MODELS_BY_SIZE, model_cache_dir
+from .base import DownloadCancelled
 from .parakeet_backend import MODEL_SIZE, ParakeetSTTBackend
 
 
@@ -14,80 +16,83 @@ class STTBackendRouter:
     def __init__(self):
         self.model_size = "base"
         self._backend = None
-        # ponytail: serialize STT; GPU batching can replace this if throughput matters.
-        self._lock = threading.RLock()
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="voicebox-stt")
 
-    @staticmethod
-    def validate_model(model_size):
-        if model_size not in (*WHISPER_HF_REPOS, MODEL_SIZE):
-            raise ValueError(f"Invalid STT model '{model_size}'")
+    async def _run(self, operation, *args):
+        return await asyncio.get_running_loop().run_in_executor(self._worker, operation, *args)
 
     @staticmethod
     def validate_language(model_size, language):
         if model_size == MODEL_SIZE:
             ParakeetSTTBackend.validate_language(language)
 
-    def _is_model_cached(self, model_size):
-        self.validate_model(model_size)
-        if model_size == MODEL_SIZE:
-            return ParakeetSTTBackend()._is_model_cached(model_size)
-        return is_model_cached(WHISPER_HF_REPOS[model_size])
-
     def is_loaded(self):
         backend = self._backend
         return backend is not None and backend.is_loaded()
 
-    def unload_model(self, model_size=None):
-        with self._lock:
-            if model_size is not None and self.model_size != model_size:
-                return False
-            was_loaded = self.is_loaded()
-            if self._backend is not None:
-                self._backend.unload_model()
-                self._backend = None
-                gc.collect()
-                if get_backend_type() == "mlx":
-                    import mlx.core as mx
+    def _unload(self, model_size=None):
+        if self._backend is None or (model_size is not None and self.model_size != model_size):
+            return False
+        was_loaded = self.is_loaded()
+        self._backend.unload_model()
+        self._backend = None
+        return was_loaded
 
-                    mx.clear_cache()
-            return was_loaded
+    async def unload_model(self, model_size=None):
+        return await self._run(self._unload, model_size)
+
+    def _delete(self, config):
+        self._unload(config.model_size)
+        cache = model_cache_dir(config)
+        if not cache.exists():
+            return False
+        shutil.rmtree(cache)
+        return True
+
+    async def delete_model(self, config):
+        return await self._run(self._delete, config)
 
     def _select(self, model_size):
-        self.validate_model(model_size)
         if self._backend is None or self.model_size != model_size:
-            self.unload_model()
+            self._unload()
             if model_size == MODEL_SIZE:
-                self._backend = ParakeetSTTBackend()
+                backend = ParakeetSTTBackend()
             else:
                 from .mlx_backend import MLXSTTBackend
 
-                self._backend = MLXSTTBackend(model_size)
+                backend = MLXSTTBackend(model_size)
             self.model_size = model_size
+            self._backend = backend
         return self._backend
 
-    def _load_sync(self, model_size, download_task):
-        with self._lock:
+    def _load(self, model_size, download_task=None):
+        def check_cancelled():
             if download_task is not None and download_task.cancelled.is_set():
                 raise DownloadCancelled("Model download cancelled")
-            backend = self._select(model_size)
-            backend._download_task = download_task
-            if download_task is not None and download_task.cancelled.is_set():
-                raise DownloadCancelled("Model download cancelled")
-            asyncio.run(backend.load_model_async(model_size))
 
-    async def load_model_async(self, model_size=None, download_task=None):
-        await asyncio.to_thread(self._load_sync, model_size or self.model_size, download_task)
+        if model_size not in MODELS_BY_SIZE:
+            raise ValueError(f"Invalid STT model '{model_size}'")
+        check_cancelled()
+        backend = self._select(model_size)
+        check_cancelled()
+        backend.load_model(download_task)
+        return backend
 
-    load_model = load_model_async
+    async def load_model(self, model_size, download_task=None):
+        await self._run(self._load, model_size, download_task)
 
-    def _transcribe_sync(self, audio_path, language, model_size):
-        with self._lock:
-            backend = self._select(model_size)
-            backend._download_task = None
-            return asyncio.run(backend.transcribe(audio_path, language, model_size))
+    def _transcribe(self, audio, language, model_size):
+        backend = self._load(model_size)
+        if isinstance(audio, str):
+            audio, _ = load_audio(audio, STT_SAMPLE_RATE)
+        return backend.transcribe(audio, language)
 
-    async def transcribe(self, audio_path, language=None, model_size=None):
-        model_size = model_size or self.model_size
-        self.validate_model(model_size)
+    async def transcribe(
+        self,
+        audio: str | np.ndarray,
+        language: str | None,
+        model_size: str,
+    ) -> str:
+        """Transcribe a local audio path or prepared 16 kHz mono samples."""
         self.validate_language(model_size, language)
-        return await asyncio.to_thread(self._transcribe_sync, audio_path, language, model_size)
+        return await self._run(self._transcribe, audio, language, model_size)

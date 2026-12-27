@@ -1,69 +1,42 @@
-import { DictationApp } from '@/components/DictationApp';
+import { QueryClientProvider } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import voiceboxLogo from '@/assets/voicebox-logo.png';
+import { DictationApp } from '@/components/DictationApp';
 import { DictateWindow } from '@/components/DictateWindow/DictateWindow';
 import { TitleBarDragRegion } from '@/components/TitleBarDragRegion';
 import { useThemeSync } from '@/hooks/useThemeSync';
-import { TOP_SAFE_AREA_PADDING } from '@/lib/constants/ui';
+import { needsServerStartup, startServer } from '@/lib/api/server';
 import { queryClient } from '@/lib/queryClient';
-import { cn } from '@/lib/utils/cn';
-import { usePlatform } from '@/platform/PlatformContext';
-import { useServerStore } from '@/stores/serverStore';
-
-function isDictateView(): boolean {
-  if (typeof window === 'undefined') return false;
-  return new URLSearchParams(window.location.search).get('view') === 'dictate';
-}
-
-export function notifyServerReady(markReady: () => void): void {
-  queryClient.invalidateQueries();
-  markReady();
-}
 
 function App() {
   useThemeSync();
 
-  // The dictate window runs in a separate Tauri webview that must skip
-  // server bootstrap (the main window owns that lifecycle) and render only
-  // the floating recording surface. Split into a sibling component so the
-  // main app's hooks are not called on the dictate path.
-  if (isDictateView()) {
-    return <DictateWindow />;
-  }
-  return <MainApp />;
+  // The floating webview shares the server started by the main window.
+  const dictating = new URLSearchParams(window.location.search).get('view') === 'dictate';
+  return (
+    <QueryClientProvider client={queryClient}>
+      {dictating ? <DictateWindow /> : <MainApp />}
+    </QueryClientProvider>
+  );
 }
 
 function MainApp() {
-  const platform = usePlatform();
-  const [serverReady, setServerReady] = useState(false);
+  const [serverReady, setServerReady] = useState(!needsServerStartup);
   const [startupError, setStartupError] = useState<string | null>(null);
   useEffect(() => {
-    if (!platform.metadata.isTauri || !import.meta.env.PROD) {
-      setServerReady(true);
-      return;
-    }
-    let ignore = false;
-    platform.lifecycle.startServer(false, useServerStore.getState().customModelsDir)
-      .then((serverUrl) => {
-        if (ignore) return;
-        useServerStore.getState().setServerUrl(serverUrl);
-        notifyServerReady(() => setServerReady(true));
-      })
-      .catch((error) => {
-        if (!ignore) setStartupError(error instanceof Error ? error.message : String(error));
-      });
-    return () => { ignore = true; };
-  }, [platform.metadata.isTauri, platform.lifecycle]);
+    if (!needsServerStartup) return;
+    let active = true;
+    void startServer().then(() => {
+      if (active) setServerReady(true);
+    }).catch((error) => {
+      if (active) setStartupError(error instanceof Error ? error.message : String(error));
+    });
+    return () => { active = false; };
+  }, []);
 
-  // Show loading screen while server is starting in Tauri
-  if (platform.metadata.isTauri && !serverReady) {
+  if (!serverReady) {
     return (
-      <div
-        className={cn(
-          'min-h-screen bg-background flex items-center justify-center',
-          TOP_SAFE_AREA_PADDING,
-        )}
-      >
+      <div className="min-h-screen bg-background flex items-center justify-center pt-12">
         <TitleBarDragRegion />
         <div className="text-center space-y-6">
           <div className="flex justify-center relative">
@@ -83,10 +56,7 @@ function MainApp() {
               <button
                 type="button"
                 className="mt-2 px-4 py-2 text-sm rounded-md bg-primary text-primary-foreground hover:bg-primary/90 transition-colors"
-                onClick={() => {
-                  setStartupError(null);
-                  window.location.reload();
-                }}
+                onClick={() => window.location.reload()}
               >
                 Retry
               </button>

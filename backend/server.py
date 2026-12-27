@@ -37,16 +37,6 @@ if __name__ == "__main__":
 
         print(f"voicebox-server {__version__}")
         sys.exit(0)
-    if getattr(sys, "frozen", False):
-        import lzma
-        import shutil
-        from pathlib import Path
-
-        library = Path(sys._MEIPASS) / "mlx/lib/mlx.metallib"
-        compressed = library.with_suffix(".metallib.xz")
-        with lzma.open(compressed, "rb") as source, library.open("wb") as target:
-            shutil.copyfileobj(source, target)
-        compressed.unlink()
     for name in ("stdout", "stderr"):
         stream = getattr(sys, name) or open(os.devnull, "w")
         setattr(sys, name, _PipeSafeStream(stream))

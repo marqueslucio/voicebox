@@ -1,174 +1,205 @@
-//! Global hotkey → dictation effect bridge.
-//!
-//! Thin adapter from `keytap::chord::ChordMatcher` to Tauri events. keytap
-//! owns the OS event tap + the chord state machine (Momentary vs Toggle,
-//! longest-match resolution, sticky-toggle semantics); this module's only
-//! job is:
-//!
-//!   1. Build a `ChordMatcher` from the user's saved PTT + Toggle chords.
-//!   2. Translate `ChordEvent` → voicebox's [`Effect`] on a dispatcher
-//!      thread.
-//!   3. Fan [`Effect`]s out into Tauri events + dictate-window show/hide.
-//!
-//! The [`Effect::RestartRecording`] signal is emitted when keytap fires
-//! `End(PTT)` and `Start(Toggle)` with the *same* [`Instant`] — which
-//! happens when the held set upgrades from a shorter chord to a longer
-//! superset in a single event (the classic PTT→hands-free transition).
-//! We detect the pair with a 5 ms peek on the matcher's receiver and
-//! coalesce into one `Restart` so hosts can discard the transition-
-//! moment audio rather than treat it as an unrelated Stop+Start pair.
-//!
-//! Left- and right-hand modifier variants are kept distinct all the way
-//! down to the OS event tap (keytap's core promise). Defaults bind to
-//! right-hand Cmd + right-hand Option on macOS / right-hand Ctrl +
-//! right-hand Shift on Windows so the usual left-hand shortcuts stay
-//! with the OS / app.
+//! Match physical shortcuts; the pill owns the active recording mode.
 
+use keytap::{EventKind, Key, RecvTimeoutError, Tap};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-
-use keytap::chord::{Chord, ChordEvent, ChordMatcher};
-use keytap::{Key, RecvTimeoutError};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::focus_capture;
-use crate::DICTATE_WINDOW_LABEL;
+use crate::{focus_capture, key_codes, DICTATE_WINDOW_LABEL};
 
-// ========================================================================
-// Public types
-// ========================================================================
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Chord {
+    Hold,
+    Toggle,
+}
 
-/// Semantic action a chord can be bound to. `PushToTalk` = hold chord to
-/// record, release to stop. `ToggleToTalk` = press chord to start recording,
-/// press again to stop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ChordAction {
-    PushToTalk,
-    ToggleToTalk,
-    /// Escape. Not user-bindable and never in [`Bindings`] — registered by
-    /// [`build_matcher`] alongside the user's chords so a transcription can
-    /// be abandoned from any app. keytap's tap is observe-only, so the key
-    /// still reaches whatever the user is working in.
+#[derive(Debug, PartialEq, Eq)]
+enum Shortcut {
+    Hold,
+    HoldActive,
+    Toggle,
+    Release,
     Cancel,
 }
 
-/// Effect produced after the chord matcher resolves an event. Hosts
-/// translate these into UI / recorder calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Effect {
-    StartRecording(ChordAction),
-    StopRecording(ChordAction),
-    /// Emitted when a push-to-talk chord is "upgraded" into the toggle
-    /// chord mid-hold — hosts may want to discard the captured audio and
-    /// restart so the transition moment isn't in the recording.
-    RestartRecording(ChordAction),
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Bindings {
+    push: HashSet<Key>,
+    toggle: HashSet<Key>,
 }
 
-/// Chord key sets from capture settings. Both actions use the same
-/// `HashSet<Key>` shape so callers don't need to know about keytap's
-/// `Chord` type.
-pub type Bindings = HashMap<ChordAction, HashSet<Key>>;
+impl Bindings {
+    pub(crate) fn parse(push: &[String], toggle: &[String]) -> Result<Self, String> {
+        fn chord(name: &str, keys: &[String]) -> Result<HashSet<Key>, String> {
+            if keys.is_empty() {
+                return Err(format!("{name} chord must have at least one key"));
+            }
+            keys.iter()
+                .map(|key| {
+                    key_codes::key_from_str(key)
+                        .ok_or_else(|| format!("Unsupported key in {name} chord: {key}"))
+                })
+                .collect()
+        }
 
-// ========================================================================
-// Monitor
-// ========================================================================
-
-pub struct HotkeyMonitor {
-    app: AppHandle,
-    active: Option<Active>,
+        let push = chord("push-to-talk", push)?;
+        let toggle = chord("toggle-to-talk", toggle)?;
+        if push == toggle {
+            return Err("Push-to-talk and toggle-to-talk chords must be different".into());
+        }
+        Ok(Self { push, toggle })
+    }
 }
 
-struct Active {
-    dispatcher: JoinHandle<()>,
+pub(crate) struct HotkeyMonitor {
+    bindings: Bindings,
+    dispatcher: Option<JoinHandle<()>>,
     shutdown: Arc<AtomicBool>,
 }
 
 impl HotkeyMonitor {
-    /// Build the monitor with initial bindings. Equivalent to constructing
-    /// an empty monitor and calling [`Self::update_bindings`] once.
-    pub fn spawn(app: AppHandle, bindings: Bindings) -> Result<Self, String> {
-        let mut m = Self { app, active: None };
-        m.apply(bindings)?;
-        Ok(m)
-    }
-
-    /// Replace the matcher and dispatcher, leaving the monitor quiet for empty bindings.
-    pub fn update_bindings(&mut self, bindings: Bindings) -> Result<(), String> {
-        self.apply(bindings)
-    }
-
-    fn stop(&mut self) {
-        if let Some(active) = self.active.take() {
-            active.shutdown.store(true, Ordering::Relaxed);
-            let _ = active.dispatcher.join();
-        }
-    }
-
-    fn apply(&mut self, bindings: Bindings) -> Result<(), String> {
-        self.stop();
-        if bindings.values().all(|set| set.is_empty()) {
-            return Ok(());
-        }
-
-        let matcher = build_matcher(&bindings)
-            .map_err(|err| format!("Could not start global shortcut detection: {err}"))?;
+    pub(crate) fn spawn(app: AppHandle, bindings: Bindings) -> Result<Self, String> {
+        let tap = Tap::new()
+            .map_err(|error| format!("Could not start global shortcut detection: {error}"))?;
+        let chords = Chords::new(&bindings);
         let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_for_thread = shutdown.clone();
-        let app = self.app.clone();
+        let flag = shutdown.clone();
         let dispatcher = thread::Builder::new()
             .name("voicebox-hotkey-dispatcher".into())
-            .spawn(move || dispatcher_loop(app, matcher, shutdown_for_thread))
-            .map_err(|err| format!("Could not start global shortcut dispatcher: {err}"))?;
-
-        self.active = Some(Active {
-            dispatcher,
+            .spawn(move || dispatch(&app, tap, chords, &flag))
+            .map_err(|error| format!("Could not start global shortcut dispatcher: {error}"))?;
+        Ok(Self {
+            bindings,
+            dispatcher: Some(dispatcher),
             shutdown,
-        });
-        Ok(())
+        })
+    }
+
+    pub(crate) fn is_running(&self, bindings: &Bindings) -> bool {
+        &self.bindings == bindings
+            && self
+                .dispatcher
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
     }
 }
 
 impl Drop for HotkeyMonitor {
     fn drop(&mut self) {
-        self.stop();
+        self.shutdown.store(true, Ordering::Relaxed);
+        if let Some(dispatcher) = self.dispatcher.take() {
+            let _ = dispatcher.join();
+        }
     }
 }
 
-// ========================================================================
-// Matcher construction + dispatch
-// ========================================================================
-
-fn build_matcher(bindings: &Bindings) -> Result<ChordMatcher<ChordAction>, keytap::Error> {
-    let mut builder = ChordMatcher::builder();
-    if let Some(keys) = bindings.get(&ChordAction::PushToTalk) {
-        if !keys.is_empty() {
-            builder = builder.add(ChordAction::PushToTalk, Chord::of(keys.iter().copied()));
-        }
-    }
-    if let Some(keys) = bindings.get(&ChordAction::ToggleToTalk) {
-        if !keys.is_empty() {
-            builder =
-                builder.add_toggle(ChordAction::ToggleToTalk, Chord::of(keys.iter().copied()));
-        }
-    }
-    // Skip the cancel chord when the user bound Escape themselves — two
-    // chords over the same key set would make the longest-match resolution
-    // ambiguous, and their dictation chord must win.
-    if !bindings.values().any(|keys| keys.contains(&Key::Escape)) {
-        builder = builder.add(ChordAction::Cancel, Chord::of([Key::Escape]));
-    }
-    builder.build()
+struct Chords {
+    bindings: Bindings,
+    held: HashSet<Key>,
+    matched: Option<Chord>,
+    cancel_on_escape: bool,
 }
 
-fn dispatcher_loop(app: AppHandle, matcher: ChordMatcher<ChordAction>, shutdown: Arc<AtomicBool>) {
+impl Chords {
+    fn new(bindings: &Bindings) -> Self {
+        Self {
+            bindings: bindings.clone(),
+            held: HashSet::new(),
+            matched: None,
+            cancel_on_escape: !bindings.push.contains(&Key::Escape)
+                && !bindings.toggle.contains(&Key::Escape),
+        }
+    }
+
+    fn key_event(&mut self, event: EventKind) -> Option<Shortcut> {
+        let added_toggle_key = match event {
+            EventKind::KeyDown(Key::Escape) if self.cancel_on_escape => {
+                return Some(Shortcut::Cancel);
+            }
+            EventKind::KeyDown(key) => {
+                let in_toggle = self.bindings.toggle.contains(&key);
+                if !in_toggle && !self.bindings.push.contains(&key) {
+                    return None;
+                }
+                self.held.insert(key) && in_toggle
+            }
+            EventKind::KeyUp(key) => {
+                if !self.held.remove(&key) {
+                    return None;
+                }
+                false
+            }
+            EventKind::KeyRepeat(_) => return None,
+        };
+
+        let push = self.bindings.push.is_subset(&self.held);
+        let toggle = self.bindings.toggle.is_subset(&self.held);
+        let next = if toggle && (!push || self.bindings.toggle.len() > self.bindings.push.len()) {
+            Some(Chord::Toggle)
+        } else if push {
+            Some(Chord::Hold)
+        } else {
+            None
+        };
+        let previous = std::mem::replace(&mut self.matched, next);
+        match (previous, next) {
+            (None, Some(Chord::Hold)) => Some(Shortcut::Hold),
+            (_, Some(Chord::Toggle)) if added_toggle_key => Some(Shortcut::Toggle),
+            (Some(Chord::Toggle), Some(Chord::Hold))
+                if matches!(event, EventKind::KeyDown(_))
+                    && self.bindings.toggle.is_subset(&self.bindings.push) =>
+            {
+                Some(Shortcut::HoldActive)
+            }
+            (Some(Chord::Hold), None | Some(Chord::Toggle)) => Some(Shortcut::Release),
+            // Releasing part of a toggle chord may leave the hold chord
+            // satisfied. A new hold starts only after it has been released.
+            _ => None,
+        }
+    }
+}
+
+fn dispatch(app: &AppHandle, tap: Tap, mut chords: Chords, shutdown: &AtomicBool) {
     while !shutdown.load(Ordering::Relaxed) {
-        match matcher.recv_timeout(Duration::from_millis(100)) {
-            Ok(event) => process_event(&app, &matcher, event),
+        let event = match tap.recv_timeout(Duration::from_millis(100)) {
+            Ok(event) => event,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
+        };
+        let Some(shortcut) = chords.key_event(event.kind) else {
+            continue;
+        };
+        let Some(window) = app.get_webview_window(DICTATE_WINDOW_LABEL) else {
+            continue;
+        };
+        match shortcut {
+            Shortcut::Cancel => {
+                let _ = window.emit("dictate:cancel", ());
+            }
+            Shortcut::Hold | Shortcut::Toggle => {
+                // Capture focus before showing the overlay. Never focus it.
+                let focus = focus_capture::capture_focus().ok();
+                if let Some(monitor) = crate::pill_monitor(&window) {
+                    let _ = window.set_position(crate::pill_position(&monitor));
+                }
+                let _ = window.set_ignore_cursor_events(false);
+                let _ = window.show();
+                let event = if shortcut == Shortcut::Hold {
+                    "dictate:start"
+                } else {
+                    "dictate:toggle"
+                };
+                let _ = window.emit(event, HashMap::from([("focus", focus)]));
+            }
+            Shortcut::HoldActive => {
+                let _ = window.emit("dictate:hold-active", ());
+            }
+            Shortcut::Release => {
+                let _ = window.emit("dictate:release", ());
+            }
         }
     }
     if let Some(window) = app.get_webview_window(DICTATE_WINDOW_LABEL) {
@@ -176,109 +207,112 @@ fn dispatcher_loop(app: AppHandle, matcher: ChordMatcher<ChordAction>, shutdown:
     }
 }
 
-/// Turn a single [`ChordEvent`] into zero or one [`Effect`]s, peeking at
-/// the matcher once for a same-Instant follow-up so upgrade transitions
-/// coalesce into [`Effect::RestartRecording`] instead of a Stop+Start
-/// pair.
-fn process_event(
-    app: &AppHandle,
-    matcher: &ChordMatcher<ChordAction>,
-    event: ChordEvent<ChordAction>,
-) {
-    match event {
-        ChordEvent::Start { id, .. } => {
-            apply_effect(app, Effect::StartRecording(id));
-        }
-        ChordEvent::End {
-            id: end_id,
-            time: end_time,
-        } => {
-            // Peek for an immediately-following Start. keytap emits
-            // End+Start atomically (same Instant) when the held set
-            // transitions between registered chords — our 5 ms window
-            // is well under perceptible latency but far longer than the
-            // channel hop between keytap's chord worker and our
-            // dispatcher.
-            match matcher.recv_timeout(Duration::from_millis(5)) {
-                // Never coalesce across the cancel chord — Escape held while
-                // a dictation chord is released is a Stop plus a Cancel, not
-                // a push-to-talk upgrade.
-                Ok(ChordEvent::Start {
-                    id: start_id,
-                    time: start_time,
-                }) if start_time == end_time
-                    && end_id != ChordAction::Cancel
-                    && start_id != ChordAction::Cancel =>
-                {
-                    apply_effect(app, Effect::RestartRecording(start_id));
-                }
-                Ok(other) => {
-                    apply_effect(app, Effect::StopRecording(end_id));
-                    // The peeked event wasn't a transition partner;
-                    // process it in its own right. Recursion depth is
-                    // bounded by the number of back-to-back chord
-                    // events, in practice 1–2.
-                    process_event(app, matcher, other);
-                }
-                Err(_) => {
-                    apply_effect(app, Effect::StopRecording(end_id));
-                }
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
     }
-}
 
-// ========================================================================
-// Effect → Tauri
-// ========================================================================
+    #[test]
+    fn rejects_identical_chords_in_different_order_with_aliases() {
+        assert!(Bindings::parse(
+            &keys(&["MetaRight", "AltRight"]),
+            &keys(&["AltGr", "MetaRight"]),
+        )
+        .is_err());
+    }
 
-fn apply_effect(app: &AppHandle, effect: Effect) {
-    match effect {
-        // The cancel chord has no recording semantics: the press asks the
-        // pill to drop an in-flight transcription, the release means nothing.
-        Effect::StartRecording(ChordAction::Cancel) => {
-            if let Some(window) = app.get_webview_window(DICTATE_WINDOW_LABEL) {
-                let _ = window.emit("dictate:cancel", ());
-            }
-        }
-        Effect::StopRecording(ChordAction::Cancel)
-        | Effect::RestartRecording(ChordAction::Cancel) => {}
-        Effect::StartRecording(_) => {
-            // Snapshot focus BEFORE we touch the window — any AppKit
-            // reshuffle triggered by set_position / show could in principle
-            // steal key focus and poison the reading. In practice those
-            // calls leave keyWindow alone, but capturing first is free.
-            let focus = focus_capture::capture_focus().ok();
+    #[test]
+    fn rejects_empty_chords() {
+        assert!(Bindings::parse(&[], &keys(&["Space"])).is_err());
+        assert!(Bindings::parse(&keys(&["Space"]), &[]).is_err());
+    }
 
-            if let Some(window) = app.get_webview_window(DICTATE_WINDOW_LABEL) {
-                // The previous hide-cycle parked the window off-screen and
-                // made it click-through — undo both before showing, so the
-                // pill lands bottom-center on the cursor's monitor and the
-                // user can actually click the error pill / stop button.
-                if let Some(monitor) = crate::pill_monitor(&window) {
-                    let _ = window.set_position(crate::pill_position(&monitor));
-                }
-                // Skip on Linux: aborts if the window was never realized
-                // (see show_dictate_window in main.rs).
-                #[cfg(not(target_os = "linux"))]
-                let _ = window.set_ignore_cursor_events(false);
-                // Deliberately no set_focus() — taking key focus would yank
-                // it out of whatever app the user was typing in, which is
-                // the opposite of what a dictation overlay should do.
-                let _ = window.show();
-                let payload = serde_json::json!({ "focus": focus });
-                let _ = window.emit("dictate:start", payload);
-            }
-        }
-        Effect::StopRecording(_) => {
-            if let Some(window) = app.get_webview_window(DICTATE_WINDOW_LABEL) {
-                let _ = window.emit("dictate:stop", ());
-            }
-        }
-        Effect::RestartRecording(_) => {
-            if let Some(window) = app.get_webview_window(DICTATE_WINDOW_LABEL) {
-                let _ = window.emit("dictate:restart", ());
-            }
-        }
+    #[test]
+    fn rejects_unknown_keys() {
+        assert!(Bindings::parse(&keys(&["Unknown"]), &keys(&["Space"])).is_err());
+    }
+
+    #[test]
+    fn accepts_distinct_valid_chords() {
+        assert!(Bindings::parse(&keys(&["MetaRight"]), &keys(&["MetaRight", "AltRight"])).is_ok());
+    }
+
+    #[test]
+    fn longer_toggle_upgrades_hold_and_release_does_not_restart_hold() {
+        use EventKind::*;
+        let bindings =
+            Bindings::parse(&keys(&["MetaRight"]), &keys(&["MetaRight", "AltRight"])).unwrap();
+        let mut chords = Chords::new(&bindings);
+        assert_eq!(
+            chords.key_event(KeyDown(Key::MetaRight)),
+            Some(Shortcut::Hold)
+        );
+        assert_eq!(
+            chords.key_event(KeyDown(Key::AltRight)),
+            Some(Shortcut::Toggle)
+        );
+        assert_eq!(chords.key_event(KeyRepeat(Key::AltRight)), None);
+        assert_eq!(chords.key_event(KeyUp(Key::AltRight)), None);
+        assert_eq!(
+            chords.key_event(KeyUp(Key::MetaRight)),
+            Some(Shortcut::Release)
+        );
+        assert_eq!(
+            chords.key_event(KeyDown(Key::MetaRight)),
+            Some(Shortcut::Hold)
+        );
+    }
+
+    #[test]
+    fn longer_hold_works_in_both_press_orders() {
+        use EventKind::*;
+        let bindings =
+            Bindings::parse(&keys(&["MetaRight", "AltRight"]), &keys(&["MetaRight"])).unwrap();
+        let mut chords = Chords::new(&bindings);
+        assert_eq!(
+            chords.key_event(KeyDown(Key::MetaRight)),
+            Some(Shortcut::Toggle)
+        );
+        assert_eq!(
+            chords.key_event(KeyDown(Key::AltRight)),
+            Some(Shortcut::HoldActive)
+        );
+        assert_eq!(
+            chords.key_event(KeyUp(Key::AltRight)),
+            Some(Shortcut::Release)
+        );
+        assert_eq!(chords.key_event(KeyUp(Key::MetaRight)), None);
+        assert_eq!(chords.key_event(KeyDown(Key::AltRight)), None);
+        assert!(chords.key_event(KeyDown(Key::Space)).is_none());
+        assert!(!chords.held.contains(&Key::Space));
+        assert_eq!(
+            chords.key_event(KeyDown(Key::MetaRight)),
+            Some(Shortcut::Hold)
+        );
+        assert_eq!(
+            chords.key_event(KeyUp(Key::AltRight)),
+            Some(Shortcut::Release)
+        );
+    }
+
+    #[test]
+    fn escape_is_independent_of_a_held_chord_unless_bound_by_the_user() {
+        let bindings = Bindings::parse(&keys(&["MetaRight"]), &keys(&["AltRight"])).unwrap();
+        let mut chords = Chords::new(&bindings);
+        chords.key_event(EventKind::KeyDown(Key::AltRight));
+        assert_eq!(
+            chords.key_event(EventKind::KeyDown(Key::Escape)),
+            Some(Shortcut::Cancel)
+        );
+
+        let bindings = Bindings::parse(&keys(&["Escape"]), &keys(&["AltRight"])).unwrap();
+        let mut chords = Chords::new(&bindings);
+        assert_eq!(
+            chords.key_event(EventKind::KeyDown(Key::Escape)),
+            Some(Shortcut::Hold)
+        );
     }
 }

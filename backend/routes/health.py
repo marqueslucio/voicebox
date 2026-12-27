@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import shutil
 import signal
 import tempfile
 from pathlib import Path
@@ -10,23 +11,18 @@ from fastapi import APIRouter
 from fastapi.responses import FileResponse
 
 from .. import config, models
-from ..services import transcribe
+from ..backends import get_stt_backend
 from ..utils.platform_detect import get_backend_type
 
 router = APIRouter()
-
-# Frontend build directory — present in Docker, absent in dev/API-only mode
-_frontend_dir = Path(__file__).resolve().parent.parent.parent / "frontend"
-
+_frontend_index = Path(__file__).resolve().parents[2] / "frontend/index.html"
 
 @router.get("/")
 async def root():
-    """Root endpoint — serves SPA index.html in Docker, JSON otherwise."""
     from .. import __version__
 
-    index = _frontend_dir / "index.html"
-    if index.is_file():
-        return FileResponse(index, media_type="text/html")
+    if _frontend_index.is_file():
+        return FileResponse(_frontend_index, media_type="text/html")
     return {"message": "voicebox API", "version": __version__}
 
 
@@ -34,11 +30,7 @@ async def root():
 async def shutdown():
     """Gracefully shutdown the server."""
 
-    async def shutdown_async():
-        await asyncio.sleep(0.1)
-        os.kill(os.getpid(), signal.SIGTERM)
-
-    asyncio.create_task(shutdown_async())
+    asyncio.get_running_loop().call_later(0.1, os.kill, os.getpid(), signal.SIGTERM)
     return {"message": "Shutting down..."}
 
 
@@ -53,7 +45,7 @@ async def watchdog_disable():
 
 @router.get("/health", response_model=models.HealthResponse)
 async def health():
-    backend = transcribe.get_whisper_model()
+    backend = get_stt_backend()
     loaded = backend.is_loaded()
     backend_type = get_backend_type()
     return models.HealthResponse(
@@ -67,62 +59,38 @@ async def health():
     )
 
 
+def _check_directory(path: Path) -> models.DirectoryCheck:
+    exists = path.exists()
+    error = None
+    if not exists:
+        error = "Directory does not exist"
+    else:
+        try:
+            with tempfile.TemporaryFile(dir=path) as probe:
+                probe.write(b"ok")
+                probe.flush()
+        except PermissionError:
+            error = "Permission denied"
+        except OSError as exc:
+            error = str(exc)
+    return models.DirectoryCheck(path=str(path.resolve()), exists=exists, writable=error is None, error=error)
+
+
 @router.get("/health/filesystem", response_model=models.FilesystemHealthResponse)
-async def filesystem_health():
-    """Check filesystem health: directory existence, write permissions, and disk space."""
-    import shutil
-
-    dirs_to_check = {
-        "captures": config.get_captures_dir(),
-        "data": config.get_data_dir(),
-    }
-
-    checks: list[models.DirectoryCheck] = []
-    all_ok = True
-
-    for _label, dir_path in dirs_to_check.items():
-        exists = dir_path.exists()
-        writable = False
-        error = None
-        if exists:
-            try:
-                with tempfile.TemporaryFile(dir=dir_path) as probe:
-                    probe.write(b"ok")
-                    probe.flush()
-                writable = True
-            except PermissionError:
-                error = "Permission denied"
-            except OSError as e:
-                error = str(e)
-        else:
-            error = "Directory does not exist"
-
-        if not exists or not writable:
-            all_ok = False
-
-        checks.append(
-            models.DirectoryCheck(
-                path=str(dir_path.resolve()),
-                exists=exists,
-                writable=writable,
-                error=error,
-            )
-        )
-
-    disk_free_mb = None
-    disk_total_mb = None
+def filesystem_health():
+    """Check capture storage write access and disk space."""
+    data = config.get_data_dir()
+    checks = [_check_directory(path) for path in (config.get_captures_dir(), data)]
+    free = total = None
     try:
-        usage = shutil.disk_usage(str(config.get_data_dir()))
-        disk_free_mb = round(usage.free / (1024 * 1024), 1)
-        disk_total_mb = round(usage.total / (1024 * 1024), 1)
-        if disk_free_mb < 500:
-            all_ok = False
+        usage = shutil.disk_usage(data)
+        free = round(usage.free / (1024 * 1024), 1)
+        total = round(usage.total / (1024 * 1024), 1)
     except OSError:
-        all_ok = False
-
+        pass
     return models.FilesystemHealthResponse(
-        healthy=all_ok,
-        disk_free_mb=disk_free_mb,
-        disk_total_mb=disk_total_mb,
+        healthy=free is not None and free >= 500 and all(check.writable for check in checks),
+        disk_free_mb=free,
+        disk_total_mb=total,
         directories=checks,
     )

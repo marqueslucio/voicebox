@@ -3,6 +3,7 @@
 import io
 
 import numpy as np
+import pytest
 import soundfile as sf
 from fastapi.testclient import TestClient
 
@@ -28,7 +29,7 @@ def test_legacy_data_and_dictation_contract(tmp_path, monkeypatch):
                 assert language == "de" and model == "turbo"
                 return "new transcript"
 
-        monkeypatch.setattr(captures, "get_whisper_model", lambda: FakeSTT())
+        monkeypatch.setattr(captures, "get_stt_backend", lambda: FakeSTT())
         audio = io.BytesIO()
         sf.write(audio, np.ones(1600, dtype=np.float32) * 0.1, 16000, format="WAV")
         response = client.post("/captures", files={"file": ("test.wav", audio.getvalue(), "audio/wav")})
@@ -45,3 +46,29 @@ def test_legacy_data_and_dictation_contract(tmp_path, monkeypatch):
         db = session.SessionLocal()
         assert db.query(CaptureSettings).one().auto_refine is True
         db.close()
+
+
+@pytest.mark.parametrize(("initial", "updated", "expected"), [
+    (False, True, False),
+    (True, False, False),
+    (True, True, True),
+])
+def test_auto_paste_requires_permission_before_and_after_stt(tmp_path, monkeypatch, initial, updated, expected):
+    config.set_data_dir(tmp_path)
+    with TestClient(app) as client:
+        assert client.put("/settings/captures", json={"allow_auto_paste": initial}).status_code == 200
+
+        class FakeSTT:
+            async def transcribe(self, audio, language, model):
+                with session.SessionLocal() as db:
+                    db.get(CaptureSettings, 1).allow_auto_paste = updated
+                    db.commit()
+                return "new transcript"
+
+        monkeypatch.setattr(captures, "get_stt_backend", lambda: FakeSTT())
+        audio = io.BytesIO()
+        sf.write(audio, np.ones(1600, dtype=np.float32) * 0.1, 16000, format="WAV")
+        response = client.post("/captures", files={"file": ("test.wav", audio.getvalue(), "audio/wav")})
+        assert response.status_code == 200, response.text
+        assert response.json()["allow_auto_paste"] is expected
+        assert client.get("/settings/captures").json()["allow_auto_paste"] is updated

@@ -23,4 +23,4 @@ The server initializes `voicebox.db` and stores recordings under `captures/` in 
 
 ## Packaging
 
-`scripts/build-server.sh` builds the Apple Silicon sidecar from `backend/venv/bin/python` or the interpreter named by `VOICEBOX_PYTHON`. PyInstaller includes the native runtime and a compressed MLX Metal library. The server expands that library inside its temporary runtime directory. Models stay in the existing cache. See [development instructions](../docs/DEVELOPMENT.md).
+`scripts/build-server.sh` builds the Apple Silicon sidecar from `backend/venv/bin/python` or the interpreter named by `VOICEBOX_PYTHON`. PyInstaller includes the native runtime and a compressed MLX Metal library. The first Whisper load expands the library in the temporary runtime directory. Parakeet can run without expanding it. Models stay in the existing cache. See [development instructions](../docs/DEVELOPMENT.md).

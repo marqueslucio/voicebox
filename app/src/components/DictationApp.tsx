@@ -10,12 +10,12 @@ import { TitleBarDragRegion } from '@/components/TitleBarDragRegion';
 import { apiClient } from '@/lib/api/client';
 import type { CaptureSettings, CaptureSettingsUpdate, STTModel } from '@/lib/api/types';
 import { parseRetention } from '@/lib/retention';
-import { isSTTLanguageSupported } from '@/lib/constants/stt';
+import { isSTTLanguageSupported, STT_MODEL_NAMES } from '@/lib/constants/stt';
 import { useCaptureRecordingSession } from '@/lib/hooks/useCaptureRecordingSession';
 import { useDictationReadiness } from '@/lib/hooks/useDictationReadiness';
 import { useChordSync } from '@/lib/hooks/useChordSync';
 import { useCaptureSettings } from '@/lib/hooks/useSettings';
-import { defaultChordKeys, displayLabelForKey } from '@/lib/utils/keyCodes';
+import { DEFAULT_CHORDS, displayLabelForKey } from '@/lib/utils/keyCodes';
 
 const button =
   'rounded-lg border border-border px-3 py-2 text-sm font-medium hover:bg-muted disabled:opacity-50';
@@ -86,30 +86,31 @@ export function DictationApp() {
   };
   const session = useCaptureRecordingSession({
     onCaptureCreated: () => setHistoryPage(0),
-    onFinalText: (text, capture) => {
-      void copy(text, capture.id);
-    },
+    onFinalText: (capture) => { void copy(capture.transcript_raw, capture.id); },
   });
+  const { status } = session;
+  const recording = status.phase === 'recording';
+  const busy = status.phase === 'transcribing' || status.phase === 'stopping';
+
   useEffect(() => {
     if (!isTauri()) return;
-    const unlisten = listen('capture:created', () => {
-      setHistoryPage(0);
-      queryClient.invalidateQueries({ queryKey: ['captures'] });
-      queryClient.invalidateQueries({ queryKey: ['model-status'] });
-    });
+    const subscriptions = [
+      listen('capture:created', () => {
+        setHistoryPage(0);
+        void queryClient.invalidateQueries({ queryKey: ['captures'] });
+        void queryClient.invalidateQueries({ queryKey: ['model-status'] });
+      }),
+      listen<string>('capture:copy-error', ({ payload }) => {
+        setError('Copy or paste failed: ' + payload);
+      }),
+    ];
+    for (const subscription of subscriptions) void subscription.catch(console.warn);
     return () => {
-      void unlisten.then((fn) => fn()).catch(console.warn);
+      for (const subscription of subscriptions) void subscription.then((unlisten) => unlisten(), () => {});
     };
   }, [queryClient]);
-  useEffect(() => {
-    if (!isTauri()) return;
-    const subscription = listen<string>('capture:copy-error', ({ payload }) => {
-      setError('Copy or paste failed: ' + payload);
-    });
-    return () => { void subscription.then((unsubscribe) => unsubscribe()).catch(console.warn); };
-  }, []);
-  const pushKeys = settings?.chord_push_to_talk_keys ?? defaultChordKeys('push');
-  const toggleKeys = settings?.chord_toggle_to_talk_keys ?? defaultChordKeys('toggle');
+  const pushKeys = settings?.chord_push_to_talk_keys ?? DEFAULT_CHORDS.push;
+  const toggleKeys = settings?.chord_toggle_to_talk_keys ?? DEFAULT_CHORDS.toggle;
   const sttModel = settings?.stt_model ?? 'turbo';
   const language = settings?.language ?? 'auto';
 
@@ -157,11 +158,11 @@ export function DictationApp() {
             <section className="rounded-xl border border-border bg-muted/30 p-5 flex items-center justify-between gap-4">
               <div>
                 <h2 className="font-semibold">
-                  {session.pillState === 'starting'
+                  {status.phase === 'starting'
                     ? 'Starting microphone…'
-                    : session.isRecording
+                    : recording
                       ? 'Listening…'
-                      : session.isBusy
+                      : busy
                         ? 'Transcribing…'
                         : settingsError
                           ? 'Transcription unavailable'
@@ -170,8 +171,9 @@ export function DictationApp() {
                           : readiness.stt?.ready ? 'Ready to dictate' : 'Transcription unavailable'}
                 </h2>
                 <p className="text-sm text-muted-foreground mt-1">
-                  {session.errorMessage ||
-                    (settingsError
+                  {status.phase === 'error'
+                    ? status.message
+                    : settingsError
                       ? 'Could not load settings.'
                       : readiness.isError
                       ? 'Could not check the transcription model.'
@@ -179,19 +181,19 @@ export function DictationApp() {
                         ? 'Checking local files…'
                         : readiness.stt?.ready
                           ? 'Your words stay on this Mac.'
-                          : 'Download a transcription model in Settings to begin.')}
+                          : 'Download a transcription model in Settings to begin.'}
                 </p>
               </div>
               <button
                 className="rounded-full bg-primary text-primary-foreground p-4 disabled:opacity-50"
-                aria-label={session.isRecording ? 'Stop recording' : 'Start recording'}
+                aria-label={recording ? 'Stop recording' : 'Start recording'}
                 disabled={
-                  !session.isRecording &&
-                  (session.isBusy || session.pillState === 'starting' || !readiness.stt?.ready)
+                  !recording &&
+                  (busy || status.phase === 'starting' || !readiness.stt?.ready)
                 }
                 onClick={session.toggleRecording}
               >
-                {session.isRecording ? <Square className="h-5 w-5" /> : <Mic className="h-5 w-5" />}
+                {recording ? <Square className="h-5 w-5" /> : <Mic className="h-5 w-5" />}
               </button>
             </section>
             <div className="flex items-baseline justify-between mt-8 mb-3">
@@ -284,12 +286,9 @@ export function DictationApp() {
                     });
                   }}
                 >
-                  <option value="parakeet-v3">Parakeet v3 (Q8)</option>
-                  <option value="base">Whisper Base</option>
-                  <option value="small">Whisper Small</option>
-                  <option value="medium">Whisper Medium</option>
-                  <option value="large">Whisper Large</option>
-                  <option value="turbo">Whisper Turbo</option>
+                  {Array.from(STT_MODEL_NAMES, ([model, label]) => (
+                    <option key={model} value={model}>{label}</option>
+                  ))}
                 </select>
               </label>
               <label className="block text-sm mt-4">
@@ -312,82 +311,59 @@ export function DictationApp() {
                   {isSTTLanguageSupported(sttModel, 'hi') && <option value="hi">Hindi</option>}
                 </select>
               </label>
-              {models.isLoading && <p role="status">Loading models…</p>}
+              {models.isLoading && <output className="block">Loading models…</output>}
               {models.isError && <p role="alert">Could not load models. Reopen Settings to retry.</p>}
               <div className="mt-5 divide-y divide-border">
-                {models.data?.models.map((model) => (
-                  <div
-                    key={model.model_name}
-                    className="py-3 flex items-center justify-between gap-3"
-                  >
-                    <div>
-                      <p className="text-sm font-medium">{model.display_name}</p>
-                      {model.error && !model.downloading && (
-                        <p role="alert" className="text-sm text-destructive">{model.error}</p>
-                      )}
-                      <p className="text-xs text-muted-foreground">
-                        {model.downloading
-                          ? 'Downloading…'
-                          : model.loaded
-                            ? 'Loaded'
-                            : model.downloaded
-                              ? 'Downloaded'
-                              : model.size_mb == null
-                                ? 'Not downloaded'
-                                : `${model.size_mb} MB`}
-                      </p>
-                    </div>
-                    <div className="flex gap-2">
-                      {model.loaded && (
-                        <button
-                          className={button}
-                          disabled={modelAction.isPending}
-                          onClick={() =>
-                            modelAction.mutate({ name: model.model_name, action: 'unload' })
-                          }
-                        >
-                          Unload
-                        </button>
-                      )}
-                      {model.downloaded ? (
-                        deleteModel === model.model_name ? (
-                          <>
-                            <button className={button} onClick={() => setDeleteModel(null)}>
-                              Cancel
-                            </button>
-                            <button
-                              className={button}
-                              disabled={modelAction.isPending}
-                              onClick={() =>
-                                modelAction.mutate({ name: model.model_name, action: 'delete' })
-                              }
-                            >
-                              Confirm delete
-                            </button>
-                          </>
-                        ) : (
+                {models.data?.models.map((model) => {
+                  const name = model.model_name;
+                  const confirmingDelete = model.downloaded && deleteModel === name;
+                  const action = model.downloaded ? 'delete' : 'download';
+                  const label = confirmingDelete ? 'Confirm delete' : model.downloaded ? 'Delete' : 'Download';
+                  const unavailable = model.downloaded ? model.loaded && !confirmingDelete : model.downloading;
+                  return (
+                    <div key={name} className="py-3 flex items-center justify-between gap-3">
+                      <div>
+                        <p className="text-sm font-medium">{model.display_name}</p>
+                        {model.error && !model.downloading && (
+                          <p role="alert" className="text-sm text-destructive">{model.error}</p>
+                        )}
+                        <p className="text-xs text-muted-foreground">
+                          {model.downloading
+                            ? 'Downloading…'
+                            : model.loaded
+                              ? 'Loaded'
+                              : model.downloaded
+                                ? 'Downloaded'
+                                : model.size_mb == null ? 'Not downloaded' : `${model.size_mb} MB`}
+                        </p>
+                      </div>
+                      <div className="flex gap-2">
+                        {model.loaded && (
                           <button
                             className={button}
-                            disabled={model.loaded || modelAction.isPending}
-                            onClick={() => setDeleteModel(model.model_name)}
+                            disabled={modelAction.isPending}
+                            onClick={() => modelAction.mutate({ name, action: 'unload' })}
                           >
-                            Delete
+                            Unload
                           </button>
-                        )
-                      ) : (
+                        )}
+                        {confirmingDelete && (
+                          <button className={button} onClick={() => setDeleteModel(null)}>Cancel</button>
+                        )}
                         <button
                           className={button}
-                          disabled={model.downloading || modelAction.isPending}
-                          onClick={() =>
-                            modelAction.mutate({ name: model.model_name, action: 'download' })
-                          }
+                          disabled={modelAction.isPending || unavailable}
+                          onClick={() => {
+                            if (model.downloaded && !confirmingDelete) setDeleteModel(name);
+                            else modelAction.mutate({ name, action });
+                          }}
                         >
-                          Download
+                          {label}
                         </button>
-                      )}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </section>
             {settingsError && (
@@ -462,6 +438,18 @@ export function DictationApp() {
   );
 }
 
+const retentionFields = [
+  ['audio_retention_hours', 'Delete dictation audio after (hours)'],
+  ['history_retention_days', 'Delete history after (days)'],
+] as const;
+
+function retentionValues(settings: CaptureSettings) {
+  return {
+    audio_retention_hours: String(settings.audio_retention_hours),
+    history_retention_days: String(settings.history_retention_days),
+  };
+}
+
 function RetentionSettings({
   settings,
   save,
@@ -469,31 +457,26 @@ function RetentionSettings({
   settings: CaptureSettings;
   save: (patch: CaptureSettingsUpdate) => Promise<CaptureSettings>;
 }) {
-  const [audio, setAudio] = useState(String(settings.audio_retention_hours));
-  const [history, setHistory] = useState(String(settings.history_retention_days));
+  const [values, setValues] = useState(() => retentionValues(settings));
   const [saving, setSaving] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [message, setMessage] = useState<{ text: string; error?: boolean }>();
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const hours = parseRetention(audio, 876000);
-    const days = parseRetention(history, 36500);
+    const hours = parseRetention(values.audio_retention_hours, 876000);
+    const days = parseRetention(values.history_retention_days, 36500);
     if (hours === null || days === null) {
-      setError('Enter whole numbers from 1 to 876,000 hours and 1 to 36,500 days.');
-      setMessage(null);
+      setMessage({ text: 'Enter whole numbers from 1 to 876,000 hours and 1 to 36,500 days.', error: true });
       return;
     }
     setSaving(true);
-    setError(null);
-    setMessage(null);
+    setMessage(undefined);
     try {
       const saved = await save({ audio_retention_hours: hours, history_retention_days: days });
-      setAudio(String(saved.audio_retention_hours));
-      setHistory(String(saved.history_retention_days));
-      setMessage('Retention settings saved.');
+      setValues(retentionValues(saved));
+      setMessage({ text: 'Retention settings saved.' });
     } catch (err) {
-      setError(`Could not save retention settings: ${String(err)}`);
+      setMessage({ text: `Could not save retention settings: ${String(err)}`, error: true });
     } finally {
       setSaving(false);
     }
@@ -507,42 +490,25 @@ function RetentionSettings({
         startup and hourly.
       </p>
       <form onSubmit={submit} className="mt-4 space-y-4" noValidate>
-        <label className="block text-sm">
-          Delete dictation audio after (hours)
-          <input
-            className="mt-1 w-full rounded-lg border border-border bg-background p-2"
-            type="text"
-            inputMode="numeric"
-            value={audio}
-            onChange={(event) => {
-              setAudio(event.target.value);
-              setMessage(null);
-            }}
-            disabled={saving}
-          />
-        </label>
-        <label className="block text-sm">
-          Delete history after (days)
-          <input
-            className="mt-1 w-full rounded-lg border border-border bg-background p-2"
-            type="text"
-            inputMode="numeric"
-            value={history}
-            onChange={(event) => {
-              setHistory(event.target.value);
-              setMessage(null);
-            }}
-            disabled={saving}
-          />
-        </label>
-        {error && (
-          <p role="alert" className="text-sm text-destructive">
-            {error}
-          </p>
-        )}
+        {retentionFields.map(([key, label]) => (
+          <label className="block text-sm" key={key}>
+            {label}
+            <input
+              className="mt-1 w-full rounded-lg border border-border bg-background p-2"
+              type="text"
+              inputMode="numeric"
+              value={values[key]}
+              onChange={(event) => {
+                setValues({ ...values, [key]: event.target.value });
+                if (!message?.error) setMessage(undefined);
+              }}
+              disabled={saving}
+            />
+          </label>
+        ))}
         {message && (
-          <p role="status" className="text-sm text-muted-foreground">
-            {message}
+          <p role={message.error ? 'alert' : 'status'} className={message.error ? 'text-sm text-destructive' : 'text-sm text-muted-foreground'}>
+            {message.text}
           </p>
         )}
         <button className={button} type="submit" disabled={saving}>

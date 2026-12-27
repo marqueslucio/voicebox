@@ -11,37 +11,15 @@ import ptBR from './locales/pt-BR/translation.json';
 import zhCN from './locales/zh-CN/translation.json';
 import zhTW from './locales/zh-TW/translation.json';
 
-export const SUPPORTED_LANGUAGES = [
-  { code: 'en', label: 'English' },
-  { code: 'es', label: 'Español' },
-  { code: 'pt-BR', label: 'Português (Brasil)' },
-  { code: 'ja', label: '日本語' },
-  { code: 'ko', label: '한국어' },
-  { code: 'zh-CN', label: '简体中文' },
-  { code: 'zh-TW', label: '繁體中文' },
-  { code: 'fr', label: 'Français' },
-  { code: 'it', label: 'Italiano' },
-] as const;
-
-export type LanguageCode = (typeof SUPPORTED_LANGUAGES)[number]['code'];
+const translations = { en, es, 'pt-BR': ptBR, ja, ko, 'zh-CN': zhCN, 'zh-TW': zhTW, fr, it };
 
 i18n
   .use(LanguageDetector)
   .use(initReactI18next)
   .init({
-    resources: {
-      en: { translation: en },
-      es: { translation: es },
-      'pt-BR': { translation: ptBR },
-      ja: { translation: ja },
-      ko: { translation: ko },
-      'zh-CN': { translation: zhCN },
-      'zh-TW': { translation: zhTW },
-      fr: { translation: fr },
-      it: { translation: it },
-    },
+    resources: Object.fromEntries(Object.entries(translations).map(([code, translation]) => [code, { translation }])),
     fallbackLng: 'en',
-    supportedLngs: SUPPORTED_LANGUAGES.map((l) => l.code),
+    supportedLngs: Object.keys(translations),
     load: 'currentOnly',
     interpolation: { escapeValue: false },
     react: { useSuspense: false },

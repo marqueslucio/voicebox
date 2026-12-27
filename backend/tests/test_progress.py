@@ -14,8 +14,8 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 
-from utils.progress import ProgressManager, get_progress_manager
-from utils.hf_progress import HFProgressTracker, create_hf_progress_callback
+from backend.utils.progress import ProgressManager, get_progress_manager
+from backend.utils.hf_progress import HFProgressTracker
 
 
 def test_progress_manager_basic():
@@ -189,46 +189,15 @@ async def test_full_integration():
 
         print("  Backend: Starting download with HFProgressTracker...")
 
-        # Set up tracking (like the real backend does)
-        progress_callback = create_hf_progress_callback("integration-test", pm)
-        tracker = HFProgressTracker(progress_callback)
+        from backend.backends.base import model_load_progress
+        from tqdm import tqdm
 
-        # Initialize progress
-        pm.update_progress(
-            model_name="integration-test",
-            current=0,
-            total=1,
-            filename="",
-            status="downloading"
-        )
-
-        # Simulate download with tqdm patching
-        with tracker.patch_download():
-            try:
-                from tqdm import tqdm
-
-                # Simulate multi-file download (like HuggingFace does)
-                files = [
-                    ("model.safetensors", 5000),
-                    ("config.json", 1000),
-                    ("tokenizer.json", 500),
-                ]
-
-                for filename, size in files:
-                    print(f"  Backend: Downloading {filename}...")
-                    with tqdm(total=size, desc=filename, unit="B") as pbar:
-                        for chunk in range(0, size, 500):
-                            chunk_size = min(500, size - chunk)
-                            pbar.update(chunk_size)
-                            await asyncio.sleep(0.05)
-
-                # Mark complete
-                print("  Backend: Download complete")
-                pm.mark_complete("integration-test")
-
-            except ImportError:
-                print("  ✗ tqdm not available")
-                pm.mark_error("integration-test", "tqdm not available")
+        # Test the production transfer wrapper with simulated Hugging Face byte updates.
+        with model_load_progress("integration-test", False):
+            for filename in ("model.safetensors", "config.json", "tokenizer.json"):
+                with tqdm(total=2_000_000, desc=filename, unit="B", disable=True) as bar:
+                    bar.update(2_000_000)
+                    await asyncio.sleep(0)
 
     # Run both
     await asyncio.gather(

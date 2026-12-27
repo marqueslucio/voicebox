@@ -1,30 +1,11 @@
 import { AlertCircle } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/lib/utils/cn';
 
-/**
- * Pill state machine shared between the settings preview and the live
- * recording pill in the Captures tab.
- */
-export type PillState = 'starting' | 'recording' | 'transcribing' | 'completed' | 'rest' | 'error';
+type PillState = 'starting' | 'recording' | 'transcribing' | 'completed' | 'rest' | 'error';
 
-const PILL_LABEL_KEYS: Record<Exclude<PillState, 'rest' | 'error'>, string> = {
-  starting: 'captures.pill.starting',
-  recording: 'captures.pill.recording',
-  transcribing: 'captures.pill.transcribing',
-  completed: 'captures.pill.completed',
-};
-
-function barModeFor(state: Exclude<PillState, 'error'>): 'generating' | 'playing' | 'idle' {
-  // 'starting' deliberately renders the muted idle bars: the mic stream
-  // isn't live yet, and showing the playing waveform would claim audio is
-  // being captured while the first words could still be lost.
-  if (state === 'recording') return 'playing';
-  if (state === 'completed' || state === 'rest' || state === 'starting') return 'idle';
-  return 'generating';
-}
-
-export function PillAudioBars({ mode }: { mode: 'generating' | 'playing' | 'idle' }) {
+function PillAudioBars({ mode }: { mode: 'generating' | 'playing' | 'idle' }) {
   return (
     <div className="flex items-center gap-[2px] h-5 shrink-0">
       {[0, 1, 2, 3, 4].map((i) => (
@@ -38,34 +19,43 @@ export function PillAudioBars({ mode }: { mode: 'generating' | 'playing' | 'idle
   );
 }
 
-function formatElapsed(ms: number): string {
-  const total = Math.max(0, Math.floor(ms / 1000));
-  const m = Math.floor(total / 60);
-  const s = total % 60;
-  return `${m}:${String(s).padStart(2, '0')}`;
+function Elapsed({ startedAt, elapsedMs }: { startedAt?: number; elapsedMs?: number }) {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    if (startedAt === undefined) return;
+    const start = startedAt;
+    let timer: number;
+    function tick() {
+      const elapsed = Math.max(0, Date.now() - start);
+      setSeconds(Math.floor(elapsed / 1000));
+      timer = window.setTimeout(tick, 1000 - elapsed % 1000);
+    }
+    tick();
+    return () => window.clearTimeout(timer);
+  }, [startedAt]);
+
+  const total = elapsedMs === undefined ? seconds : Math.floor(elapsedMs / 1000);
+  return (
+    <span className="text-xs tabular-nums text-accent/70 font-medium shrink-0 -ml-1">
+      {Math.floor(total / 60)}:{String(total % 60).padStart(2, '0')}
+    </span>
+  );
 }
 
-/**
- * Floating pill shown during capture. `state` drives the label, dot animation,
- * and bar motion; `elapsedMs` freezes at whatever the caller last passed in
- * (recording advances the timer, transcribing holds the final value).
- * The ``error`` state renders a destructive variant — a clickable pill that
- * copies its message to the clipboard on press and calls ``onDismiss``.
- */
 export function CapturePill({
   state,
+  startedAt,
   elapsedMs,
   onStop,
   errorMessage,
   onDismiss,
-  className,
 }: {
   state: PillState;
-  elapsedMs: number;
+  startedAt?: number;
+  elapsedMs?: number;
   onStop?: () => void;
   errorMessage?: string | null;
   onDismiss?: () => void;
-  className?: string;
 }) {
   const { t } = useTranslation();
 
@@ -74,14 +64,13 @@ export function CapturePill({
       <ErrorPill
         message={errorMessage ?? t('captures.pill.errorFallback')}
         onDismiss={onDismiss}
-        className={className}
       />
     );
   }
 
   const visible = state !== 'rest';
-  const labelText = t(state === 'rest' ? PILL_LABEL_KEYS.recording : PILL_LABEL_KEYS[state]);
-  const barMode = barModeFor(state);
+  const labelText = t(`captures.pill.${state === 'rest' ? 'recording' : state}`);
+  const barMode = state === 'recording' ? 'playing' : state === 'transcribing' ? 'generating' : 'idle';
 
   const dot = (
     <span className="relative flex h-2 w-2 shrink-0">
@@ -121,7 +110,6 @@ export function CapturePill({
         completedStroke,
         'transition-opacity duration-300 ease-out',
         visible ? 'opacity-100' : 'opacity-0 pointer-events-none',
-        className,
       )}
     >
       {stopButton}
@@ -129,9 +117,7 @@ export function CapturePill({
         {labelText}
       </span>
       <PillAudioBars mode={barMode} />
-      <span className="text-xs tabular-nums text-accent/70 font-medium shrink-0 -ml-1">
-        {formatElapsed(elapsedMs)}
-      </span>
+      <Elapsed key={state === 'starting' ? 'starting' : 'active'} startedAt={startedAt} elapsedMs={elapsedMs} />
     </div>
   );
 }
@@ -139,27 +125,23 @@ export function CapturePill({
 function ErrorPill({
   message,
   onDismiss,
-  className,
 }: {
   message: string;
   onDismiss?: () => void;
-  className?: string;
 }) {
   const { t } = useTranslation();
   const handleClick = async () => {
     try {
       await navigator.clipboard.writeText(message);
-    } catch {
-      // Clipboard access can be denied in rare webview configs — ignore,
-      // we still want the dismiss to land.
+    } finally {
+      onDismiss?.();
     }
-    onDismiss?.();
   };
 
   return (
     <button
       type="button"
-      onClick={handleClick}
+      onClick={() => void handleClick().catch(() => {})}
       title={t('captures.pill.errorCopyTooltip')}
       className={cn(
         'inline-flex items-center gap-2.5 px-4 h-10 rounded-full',
@@ -167,7 +149,6 @@ function ErrorPill({
         'dark:bg-black/65 dark:ring-0 dark:shadow-none dark:backdrop-blur-md dark:text-red-300 dark:hover:bg-black/80',
         'max-w-[380px] transition-colors',
         'focus:outline-none focus:ring-2 focus:ring-red-400/50',
-        className,
       )}
     >
       <AlertCircle className="h-3.5 w-3.5 shrink-0" />

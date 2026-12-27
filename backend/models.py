@@ -12,13 +12,6 @@ from .utils.capture_chords import (
 )
 
 
-class TranscriptionRequest(BaseModel):
-    """Request model for audio transcription."""
-
-    language: Optional[str] = None
-    model: Optional[str] = Field(None, pattern="^(base|small|medium|large|turbo|parakeet-v3)$")
-
-
 class TranscriptionResponse(BaseModel):
     """Response model for transcription."""
 
@@ -27,7 +20,7 @@ class TranscriptionResponse(BaseModel):
 
 
 class RefinementFlagsModel(BaseModel):
-    """Boolean toggles that drive the refinement prompt builder."""
+    """Refinement flags stored with older captures."""
 
     smart_cleanup: bool = True
     self_correction: bool = True
@@ -62,15 +55,7 @@ class CaptureListResponse(BaseModel):
 
 
 class CaptureCreateResponse(CaptureResponse):
-    """
-    Response model for ``POST /captures``.
-
-    Adds ``auto_refine`` and ``allow_auto_paste`` — the server-side settings
-    captured at the moment the capture was created. The client reads these to
-    decide whether to chain a refinement request and whether to fire the
-    synthetic-paste pipeline, so it doesn't need a synced local copy of the
-    capture_settings table across sibling Tauri webviews.
-    """
+    """Capture with the paste setting sampled at request time."""
 
     auto_refine: bool
     allow_auto_paste: bool
@@ -84,7 +69,7 @@ class CaptureRetranscribeRequest(BaseModel):
 
 
 class CaptureSettingsResponse(BaseModel):
-    """Server-persisted defaults for the capture / refine flow."""
+    """Server-persisted defaults for the capture settings."""
 
     stt_model: str = Field(default="turbo", pattern="^(base|small|medium|large|turbo|parakeet-v3)$")
     language: str = Field(default="auto")
