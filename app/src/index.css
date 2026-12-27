@@ -34,7 +34,7 @@
   --primary: 43 55% 58%;
   --primary-foreground: 0 0% 100%;
   --muted: 0 0% 90%;
-  --muted-foreground: 0 0% 47%;
+  --muted-foreground: 0 0% 40%;
   --accent: 43 55% 58%;
   --accent-foreground: 0 0% 100%;
   --destructive: 0 84.2% 60.2%;
@@ -59,6 +59,17 @@
   --ring: 0 0% 40%;
 }
 
+/* Main window only. The floating pill shares this file and keeps its own colors. */
+:root:has(.app-shell) {
+  color-scheme: light;
+  --destructive: 0 72% 42%;
+}
+.dark:has(.app-shell) {
+  color-scheme: dark;
+  --destructive: 0 75% 62%;
+  --border: 0 0% 18%;
+}
+
 @layer base {
   * {
     @apply border-border;
@@ -70,57 +81,8 @@
   body {
     @apply bg-background text-foreground;
   }
-  /* Hide scrollbars globally */
-  * {
-    scrollbar-width: none; /* Firefox */
-    -ms-overflow-style: none; /* IE and Edge */
-  }
-  *::-webkit-scrollbar {
-    display: none; /* Chrome, Safari, Opera */
-  }
 }
 
-@keyframes fadeInScale {
-  from {
-    opacity: 0;
-    transform: scale(0.8);
-  }
-  to {
-    opacity: 1;
-    transform: scale(1);
-  }
-}
-
-@keyframes fadeIn {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
-
-.animate-fade-in-scale {
-  animation: fadeInScale 0.5s ease-out forwards;
-}
-
-.animate-fade-in-delayed {
-  animation: fadeIn 0.5s ease-out 0.15s forwards;
-  opacity: 0;
-}
-
-.shiny-text {
-  background-image: linear-gradient(120deg, hsl(var(--muted-foreground)) 35%, hsl(var(--foreground)) 50%, hsl(var(--muted-foreground)) 65%);
-  background-size: 200% auto;
-  background-clip: text;
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  animation: textShine 2s linear infinite;
-}
-@keyframes textShine {
-  from { background-position: 150% center; }
-  to { background-position: -50% center; }
-}
 .pill-bar { height: 8px; }
 .pill-bar-generating { height: 6px; animation: barGenerating 0.6s ease-in-out infinite; }
 .pill-bar-playing { animation: barPlaying 1.2s ease-in-out infinite; }
@@ -135,5 +97,5 @@
   75% { height: 12px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .shiny-text, .pill-bar { animation: none; }
+  .pill-bar { animation: none; }
 }

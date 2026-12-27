@@ -57,6 +57,14 @@ export function modifierSideHint(name: string): 'L' | 'R' | null {
   return MODIFIER_INFO.get(name)?.side ?? null;
 }
 
+/** Plain-text chord, e.g. "Right ⌘ + Right ⌥ + Space". */
+export function chordLabel(keys: string[]): string {
+  return keys.map((key) => {
+    const side = modifierSideHint(key);
+    return `${side ? (side === 'L' ? 'Left ' : 'Right ') : ''}${displayLabelForKey(key)}`;
+  }).join(' + ');
+}
+
 function sortOrder(name: string) {
   return MODIFIER_INFO.get(name)?.order ?? MODIFIERS.length;
 }

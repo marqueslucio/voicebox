@@ -25,7 +25,6 @@
     "permissions": {
       "accessibility": {
         "title": "Conceda a permissão de Acessibilidade para ativar a colagem automática",
-        "body": "O Voicebox precisa de <path>Ajustes do Sistema → Privacidade e Segurança → Acessibilidade</path> para colar transcrições em outros apps. Seu ditado ainda aparece na aba Capturas sem isso.",
         "openSettings": "Abrir Ajustes",
         "recheck": "Já ativei",
         "rechecking": "Verificando…",
@@ -33,7 +32,6 @@
       },
       "inputMonitoring": {
         "title": "Conceda Monitoramento de Entrada para ativar o atalho global",
-        "body": "O Voicebox precisa de <path>Ajustes do Sistema → Privacidade e Segurança → Monitoramento de Entrada</path> para detectar sua combinação de ditado. A opção está ligada, mas o macOS está bloqueando os eventos de tecla até você permitir.",
         "openSettings": "Abrir Ajustes",
         "recheck": "Já ativei",
         "rechecking": "Verificando…",

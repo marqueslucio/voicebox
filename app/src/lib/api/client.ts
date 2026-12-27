@@ -26,8 +26,8 @@ class ApiClient {
     }
     return response.json();
   }
-  listCaptures(limit = 50, offset = 0) {
-    return this.request<CaptureListResponse>(`/captures?limit=${limit}&offset=${offset}`);
+  listCaptures(limit = 50, offset = 0, options?: { signal?: AbortSignal }) {
+    return this.request<CaptureListResponse>(`/captures?limit=${limit}&offset=${offset}`, options);
   }
   createCapture(file: File) {
     const body = new FormData();

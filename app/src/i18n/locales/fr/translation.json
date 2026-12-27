@@ -25,7 +25,6 @@
     "permissions": {
       "accessibility": {
         "title": "Accordez l'autorisation d'accessibilité pour activer le collage automatique",
-        "body": "Voicebox a besoin de <path>Réglages Système → Confidentialité et Sécurité → Accessibilité</path> pour coller les transcriptions dans d'autres applications. Vos dictées arriveront quand même dans l'onglet Captures sans cela.",
         "openSettings": "Ouvrir les réglages",
         "recheck": "Je l'ai activé",
         "rechecking": "Vérification…",
@@ -33,7 +32,6 @@
       },
       "inputMonitoring": {
         "title": "Accordez la surveillance d'entrée pour activer le raccourci global",
-        "body": "Voicebox a besoin de <path>Réglages Système → Confidentialité et Sécurité → Surveillance d'entrée</path> pour détecter votre combinaison de dictée. L'interrupteur est activé, mais macOS bloque les événements clavier tant que vous ne l'autorisez pas.",
         "openSettings": "Ouvrir les réglages",
         "recheck": "Je l'ai activé",
         "rechecking": "Vérification…",

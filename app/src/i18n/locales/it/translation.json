@@ -25,7 +25,6 @@
     "permissions": {
       "accessibility": {
         "title": "Concedi il permesso di Accessibilità per attivare l'incollo automatico",
-        "body": "Voicebox richiede <path>Impostazioni di Sistema → Privacy e Sicurezza → Accessibilità</path> per incollare le trascrizioni in altre app. Senza di questo, la tua dettatura verrà comunque salvata nella scheda Acquisizioni.",
         "openSettings": "Apri Impostazioni",
         "recheck": "L'ho abilitato",
         "rechecking": "Verifica in corso…",
@@ -33,7 +32,6 @@
       },
       "inputMonitoring": {
         "title": "Concedi il Monitoraggio input per attivare la scorciatoia globale",
-        "body": "Voicebox richiede <path>Impostazioni di Sistema → Privacy e Sicurezza → Monitoraggio input</path> per rilevare la tua combinazione di dettatura. L'opzione è attiva, ma macOS sta bloccando gli eventi della tastiera finché non lo consenti.",
         "openSettings": "Opzioni Impostazioni",
         "recheck": "L'ho abilitato",
         "rechecking": "Verifica in corso…",

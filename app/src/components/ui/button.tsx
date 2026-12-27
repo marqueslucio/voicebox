@@ -13,14 +13,14 @@ export function Button({
   return (
     <button
       className={cn(
-        'inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-full text-sm',
+        'inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-md text-[13px]',
         'font-medium ring-offset-background transition-colors focus-visible:outline-none focus-visible:ring-2',
         'focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50',
         '[&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0',
         variant === 'outline'
-          ? 'border border-input bg-background hover:bg-accent hover:border-accent hover:text-accent-foreground'
-          : 'bg-accent text-accent-foreground hover:bg-accent/90',
-        size === 'sm' ? 'h-9 px-3' : 'h-10 px-4 py-2',
+          ? 'border border-border hover:bg-muted'
+          : 'bg-foreground text-background hover:bg-foreground/85',
+        size === 'sm' ? 'h-7 px-2.5' : 'h-8 px-3.5',
         className,
       )}
       {...props}

@@ -47,7 +47,7 @@ export interface CaptureSettings {
 export type CaptureSettingsUpdate = Partial<CaptureSettings>;
 
 export interface CaptureReadinessResponse {
-  stt: { ready: boolean; size: string };
+  stt: { ready: boolean; model_name: string; size: string };
 }
 
 export interface ModelStatus {

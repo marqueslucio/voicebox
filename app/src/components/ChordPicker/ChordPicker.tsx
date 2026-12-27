@@ -1,6 +1,5 @@
 import * as Dialog from '@radix-ui/react-dialog';
-import { Keyboard, X } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { type RefObject, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import {
@@ -15,14 +14,15 @@ import { cn } from '@/lib/utils/cn';
 export function ChordPicker({
   open,
   title,
-  description,
+  triggerRef,
   initialKeys,
   onSave,
   onCancel,
 }: {
   open: boolean;
   title: string;
-  description: string;
+  /** Gets focus back when the dialog closes. */
+  triggerRef: RefObject<HTMLButtonElement>;
   initialKeys: string[];
   onSave: (keys: string[]) => void;
   onCancel: () => void;
@@ -107,23 +107,21 @@ export function ChordPicker({
   return (
     <Dialog.Root open={open} onOpenChange={(next) => { if (!next) onCancel(); }}>
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/80 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/40" />
         <Dialog.Content
           onOpenAutoFocus={(event) => {
             if (!captureRef.current) return;
             event.preventDefault();
             captureRef.current.focus();
           }}
-          className={cn(
-            'fixed left-[50%] top-[50%] z-50 grid w-full max-w-lg translate-x-[-50%] translate-y-[-50%] gap-4 border bg-background p-6 shadow-lg duration-200 sm:max-w-md sm:rounded-lg',
-            'data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95 data-[state=open]:slide-in-from-left-1/2 data-[state=open]:slide-in-from-top-[48%]',
-            'data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 data-[state=closed]:slide-out-to-left-1/2 data-[state=closed]:slide-out-to-top-[48%]',
-          )}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            triggerRef.current?.focus();
+          }}
+          aria-describedby={undefined}
+          className="fixed left-1/2 top-1/2 z-50 grid max-h-[calc(100vh-1.5rem)] w-[calc(100%-1.5rem)] max-w-sm -translate-x-1/2 -translate-y-1/2 gap-3 overflow-y-auto rounded-lg border bg-background p-4 text-[13px] shadow-lg"
         >
-          <div className="flex flex-col space-y-1.5 text-center sm:text-left">
-            <Dialog.Title className="text-lg font-semibold leading-none tracking-tight">{title}</Dialog.Title>
-            <Dialog.Description className="text-sm text-muted-foreground">{description}</Dialog.Description>
-          </div>
+          <Dialog.Title className="font-semibold">{title}</Dialog.Title>
 
           {/* biome-ignore lint/a11y/useSemanticElements: Shortcut input records key codes and displays them as individual keycaps. */}
           <div
@@ -131,16 +129,15 @@ export function ChordPicker({
             role="textbox"
             aria-label={t('captures.chord.pressShortcut')}
             tabIndex={0}
-            className="rounded-lg border border-border bg-muted/30 p-6 outline-none focus:ring-2 focus:ring-accent"
+            className="rounded-md bg-muted p-3 outline-none focus:ring-2 focus:ring-ring"
           >
-            <div className="flex flex-col items-center gap-3">
-              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                <Keyboard className="h-3.5 w-3.5" />
+            <div className="flex flex-col items-center gap-2 text-center">
+              <div className="text-xs text-muted-foreground">
                 {held.length > 0 ? t('captures.chord.capturing') : t('captures.chord.pressShortcut')}
               </div>
               <div className="flex flex-wrap items-center justify-center gap-1.5 min-h-[2.5rem]">
                 {displayKeys.length === 0 ? (
-                  <span className="text-sm text-muted-foreground italic">
+                  <span className="text-muted-foreground">
                     {t('captures.chord.noKeys')}
                   </span>
                 ) : (
@@ -155,7 +152,7 @@ export function ChordPicker({
             </div>
           </div>
 
-          <div className="flex flex-col-reverse sm:flex-row sm:justify-end sm:space-x-2">
+          <div className="flex justify-end gap-2">
             <Button variant="outline" onClick={onCancel}>
               {t('common.cancel')}
             </Button>
@@ -163,10 +160,6 @@ export function ChordPicker({
               {t('common.save')}
             </Button>
           </div>
-          <Dialog.Close className="absolute right-4 top-4 rounded-sm opacity-70 ring-offset-background transition-opacity hover:opacity-100 focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 disabled:pointer-events-none data-[state=open]:bg-accent data-[state=open]:text-muted-foreground">
-            <X className="h-4 w-4" />
-            <span className="sr-only">Close</span>
-          </Dialog.Close>
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
@@ -179,13 +172,12 @@ function ChordKey({ name }: { name: string }) {
     <span
       className={cn(
         'relative inline-flex items-center justify-center h-8 min-w-[2rem] px-2',
-        'rounded-md border border-border bg-background font-mono text-sm font-medium',
-        'shadow-sm text-foreground',
+        'rounded-md border border-border bg-background text-[13px] font-medium',
       )}
     >
       {displayLabelForKey(name)}
       {side ? (
-        <span className="absolute -top-1 -right-1 h-3.5 min-w-[0.875rem] px-0.5 rounded-sm bg-accent text-[8px] font-bold leading-none flex items-center justify-center text-accent-foreground">
+        <span className="absolute -top-1 -right-1 h-3.5 min-w-[0.875rem] px-0.5 rounded-sm bg-foreground text-[9px] font-medium leading-none flex items-center justify-center text-background">
           {side}
         </span>
       ) : null}

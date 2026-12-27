@@ -45,10 +45,10 @@
     "windows": [
       {
         "title": "",
-        "width": 620,
-        "height": 760,
-        "minWidth": 560,
-        "minHeight": 560,
+        "width": 380,
+        "height": 276,
+        "minWidth": 340,
+        "minHeight": 260,
         "resizable": true,
         "fullscreen": false,
         "devtools": true,

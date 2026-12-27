@@ -25,7 +25,6 @@
     "permissions": {
       "accessibility": {
         "title": "授予輔助使用權限以啟用自動貼上",
-        "body": "Voicebox 需要 <path>系統設定 → 私隱與安全性 → 輔助使用</path> 才能將轉錄文字貼到其他 App。即使沒有此權限,口述內容仍會出現在「擷取」分頁。",
         "openSettings": "開啟設定",
         "recheck": "我已啟用",
         "rechecking": "檢查中…",
@@ -33,7 +32,6 @@
       },
       "inputMonitoring": {
         "title": "授予輸入監控權限以啟用全域快捷鍵",
-        "body": "Voicebox 需要 <path>系統設定 → 私隱與安全性 → 輸入監控</path> 才能偵測您的口述組合鍵。功能已開啟,但 macOS 在您允許前會封鎖按鍵事件。",
         "openSettings": "開啟設定",
         "recheck": "我已啟用",
         "rechecking": "檢查中…",
