@@ -15,7 +15,7 @@ from ..backends import get_stt_backend
 from ..database import Capture as DBCapture
 from ..models import CaptureResponse, RefinementFlagsModel
 from ..utils.audio import STT_SAMPLE_RATE, load_audio, resample, save_audio, trim_trailing_silence
-from .transcript_cleanup import collapse_repetitive_artifacts
+from .transcript_cleanup import collapse_repetitive_artifacts, remove_german_fillers
 from .retention import audio_available, available_audio_path, remove_unshared_audio
 
 logger = logging.getLogger(__name__)
@@ -67,11 +67,14 @@ def _prepare_audio(audio_bytes, raw_path, audio_path):
                 raw_path.unlink(missing_ok=True)
 
 
-async def _transcribe(audio, language, stt_model):
+async def _transcribe(audio, language, stt_model, *, source):
     backend = get_stt_backend()
     model = stt_model or backend.model_size
     text = await backend.transcribe(audio, language, model)
-    return model, collapse_repetitive_artifacts(text)
+    text = collapse_repetitive_artifacts(text)
+    if source == "dictation" and (language is None or language.lower() in {"auto", "de", "de-de"}):
+        text = remove_german_fillers(text)
+    return model, text
 
 
 async def create_capture(
@@ -107,7 +110,7 @@ async def create_capture(
                 await preparation
             raise
 
-        resolved_stt, transcript = await _transcribe(audio, language, stt_model)
+        resolved_stt, transcript = await _transcribe(audio, language, stt_model, source=source)
 
         row = DBCapture(
             id=capture_id,
@@ -173,7 +176,7 @@ async def retranscribe_capture(
     if resolved is None:
         raise FileNotFoundError(f"Audio for capture {capture_id} is missing")
 
-    resolved_stt, transcript = await _transcribe(str(resolved), language, stt_model)
+    resolved_stt, transcript = await _transcribe(str(resolved), language, stt_model, source=row.source)
 
     row.transcript_raw = transcript
     row.stt_model = resolved_stt

@@ -73,3 +73,48 @@ def test_auto_paste_requires_permission_before_and_after_stt(tmp_path, monkeypat
         assert response.status_code == 200, response.text
         assert response.json()["allow_auto_paste"] is expected
         assert client.get("/settings/captures").json()["allow_auto_paste"] is updated
+
+
+@pytest.mark.parametrize(("source", "language", "model", "raw", "expected"), [
+    ("dictation", "de", "turbo", "Äh, der Zug kommt.", "Der Zug kommt."),
+    ("dictation", "de-DE", "parakeet-v3", "Äh, der Zug kommt.", "Der Zug kommt."),
+    ("dictation", "auto", "turbo", "Äh, ähm!", ""),
+    ("dictation", "en", "turbo", "Äh, der Zug kommt.", "Äh, der Zug kommt."),
+    ("recording", "de", "turbo", "Äh, der Zug kommt.", "Äh, der Zug kommt."),
+    ("file", "de", "turbo", "Äh, der Zug kommt.", "Äh, der Zug kommt."),
+])
+def test_german_fillers_are_removed_only_from_dictation(
+    tmp_path, monkeypatch, source, language, model, raw, expected,
+):
+    config.set_data_dir(tmp_path)
+
+    class FakeSTT:
+        async def transcribe(self, audio, resolved_language, resolved_model):
+            assert resolved_language == (None if language == "auto" else language)
+            assert resolved_model == model
+            return raw
+
+    monkeypatch.setattr(captures, "get_stt_backend", lambda: FakeSTT())
+    audio = io.BytesIO()
+    sf.write(audio, np.ones(1600, dtype=np.float32) * 0.1, 16000, format="WAV")
+    with TestClient(app) as client:
+        response = client.post(
+            "/captures",
+            files={"file": ("test.wav", audio.getvalue(), "audio/wav")},
+            data={"source": source, "language": language, "stt_model": model},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["transcript_raw"] == expected
+        capture_id = response.json()["id"]
+        with session.SessionLocal() as db:
+            row = db.get(Capture, capture_id)
+            assert row.transcript_raw == expected
+            row.transcript_raw = "old transcript"
+            db.commit()
+
+        response = client.post(
+            f"/captures/{capture_id}/retranscribe", json={"language": language, "model": model},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["transcript_raw"] == expected
+        assert client.get(f"/captures/{capture_id}").json()["transcript_raw"] == expected

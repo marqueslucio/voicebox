@@ -41,6 +41,7 @@ def native(monkeypatch, tmp_path):
 
 
 def test_cohere_dictation_api_uses_selected_model(monkeypatch, tmp_path, native):
+    native.session.run.return_value.text = " Probetext, äh. "
     monkeypatch.setattr(backends, "_stt_backend", STTBackendRouter())
     config.set_data_dir(tmp_path)
     file = io.BytesIO()
@@ -59,13 +60,13 @@ def test_cohere_dictation_api_uses_selected_model(monkeypatch, tmp_path, native)
         assert ready["ready"] and ready["model_name"] == cohere.MODEL_NAME and ready["size"] == cohere.MODEL_SIZE
         native.lookup.assert_called_with(cohere.HF_REPO, cohere.MODEL_FILENAME, revision=cohere.MODEL_REVISION)
         assert client.post("/transcribe", files=audio, data={"language": "ru"}).status_code == 400
-        capture = client.post("/captures", files=audio)
+        capture = client.post("/captures", files=audio, data={"source": "dictation"})
         assert capture.status_code == 200, capture.text
         assert capture.json()["stt_model"] == cohere.MODEL_SIZE
-        assert capture.json()["transcript_raw"] == "Probetext"
+        assert capture.json()["transcript_raw"] == "Probetext."
         response = client.post("/transcribe", files=audio, data={"language": "auto"})
         assert response.status_code == 200, response.text
-        assert response.json() == {"text": "Probetext", "duration": 0.1}
+        assert response.json() == {"text": "Probetext, äh.", "duration": 0.1}
         languages = []
         for args, kwargs in native.session.run.call_args_list:
             pcm, = args
@@ -79,6 +80,7 @@ def test_cohere_dictation_api_uses_selected_model(monkeypatch, tmp_path, native)
         capture_id = capture.json()["id"]
         retry = client.post(f"/captures/{capture_id}/retranscribe", json={"model": cohere.MODEL_SIZE, "language": "de-DE"})
         assert retry.status_code == 200, retry.text
+        assert retry.json()["transcript_raw"] == "Probetext."
         assert native.session.run.call_args.kwargs["language"] == "de"
 
         statuses = client.get("/models/status").json()["models"]

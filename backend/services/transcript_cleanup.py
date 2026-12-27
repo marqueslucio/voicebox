@@ -1,6 +1,58 @@
-"""Remove repeated STT artifacts."""
+"""Remove STT artifacts and spoken fillers from transcripts."""
 
 import re
+
+
+_FILLER_WORD = r"(?:ä|a\u0308)+h+m*"
+# Match quotations first so a directly quoted filler stays part of the transcript.
+_QUOTES_OR_FILLERS = re.compile(
+    r"„[^„“]*“|“[^“”]*”|‚[^‚‘]*‘|‘(?:[^‘’]|(?<=\w)’(?=\w))*’(?!\w)|«[^«»]*»|»[^»«]*«|"
+    r"‹[^‹›]*›|›[^›‹]*‹|\"[^\"]*\"|(?<!\w)'(?:[^']|(?<=\w)'(?=\w))*'(?!\w)|"
+    rf"(?P<filler>(?<![^\s,]){_FILLER_WORD}(?:[, \t]+{_FILLER_WORD})*)"
+    r"(?=[,.;:!?…]*(?:\s|$))",
+    re.IGNORECASE,
+)
+_FILLER_SUFFIX = re.compile(r"[ \t]*([,.;:!?…]*)[ \t]*")
+_SENTENCE_END = (".", "!", "?", "…", "\n", "\r")
+
+
+def _capitalize_initial_word(text: str) -> str:
+    words = text.split(maxsplit=1)
+    if words:
+        first = words[0].rstrip(",.;:!?…")
+        if first.isalpha() and first.islower():
+            return text[:1].upper() + text[1:]
+    return text
+
+
+def remove_german_fillers(text: str) -> str:
+    """Remove standalone äh/ähm and their elongated forms from dictation."""
+    parts = []
+    end = 0
+    capitalize_next = False
+    for match in _QUOTES_OR_FILLERS.finditer(text):
+        if match["filler"] is None:
+            continue
+        before = text[end:match.start()].rstrip(" ,\t")
+        if capitalize_next:
+            before = _capitalize_initial_word(before)
+        at_sentence_start = not before or before.endswith(_SENTENCE_END)
+        suffix = _FILLER_SUFFIX.match(text, match.end())
+        if not at_sentence_start:
+            before += suffix[1].lstrip(",")
+        capitalize_next = at_sentence_start or before.endswith(_SENTENCE_END)
+        end = suffix.end()
+        if before and end < len(text) and not text[end].isspace() and not before.endswith(("\n", "\r")):
+            before += " "
+        parts.append(before)
+
+    if not parts:
+        return text
+
+    tail = text[end:]
+    if capitalize_next:
+        tail = _capitalize_initial_word(tail)
+    return ("".join(parts) + tail).strip()
 
 _REPETITION_RUN_THRESHOLD = 6
 
