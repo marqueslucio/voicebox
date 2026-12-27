@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import cohere_backend
 from .base import cached_whisper_path
 from .parakeet_backend import HF_REPO, MODEL_FILENAME, MODEL_NAME, MODEL_SIZE, ParakeetSTTBackend
 
@@ -31,6 +32,11 @@ MODELS = (
       for size, repo in WHISPER_HF_REPOS.items()),
     ModelConfig(MODEL_NAME, "Parakeet v3 (Q8)", "parakeet", HF_REPO, MODEL_SIZE, 714,
                 MODEL_FILENAME),
+    ModelConfig(
+        cohere_backend.MODEL_NAME, "Cohere Transcribe 2 Nano (Q4)", "cohere",
+        cohere_backend.HF_REPO, cohere_backend.MODEL_SIZE, round(cohere_backend.MODEL_BYTES / 1_000_000),
+        cohere_backend.MODEL_FILENAME,
+    ),
 )
 MODELS_BY_SIZE = {model.model_size: model for model in MODELS}
 _MODELS_BY_NAME = {model.model_name: model for model in MODELS}
@@ -39,6 +45,8 @@ _MODELS_BY_NAME = {model.model_name: model for model in MODELS}
 def check_model_cached(config: ModelConfig) -> bool:
     if config.engine == "parakeet":
         return ParakeetSTTBackend._cached_path() is not None
+    if config.engine == "cohere":
+        return cohere_backend.CohereSTTBackend._cached_path() is not None
     return cached_whisper_path(config.hf_repo_id) is not None
 
 

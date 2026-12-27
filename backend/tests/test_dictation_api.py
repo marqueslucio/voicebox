@@ -39,7 +39,8 @@ def test_legacy_data_and_dictation_contract(tmp_path, monkeypatch):
         assert client.get("/captures/old").json()["transcript_refined"] == "old refined"
         assert client.get("/capture/readiness").json().keys() == {"stt"}
         assert {m["model_name"] for m in client.get("/models/status").json()["models"]} == {
-            "whisper-base", "whisper-small", "whisper-medium", "whisper-large", "whisper-turbo", "parakeet-tdt-0.6b-v3"
+            "whisper-base", "whisper-small", "whisper-medium", "whisper-large", "whisper-turbo",
+            "parakeet-tdt-0.6b-v3", "cohere-transcribe-2.0-nano-q4",
         }
         assert client.post("/captures/old/refine", json={}).status_code == 404
         assert client.post("/generate", json={}).status_code == 404

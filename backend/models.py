@@ -12,6 +12,9 @@ from .utils.capture_chords import (
 )
 
 
+STT_MODEL_PATTERN = "^(base|small|medium|large|turbo|parakeet-v3|cohere-nano)$"
+
+
 class TranscriptionResponse(BaseModel):
     """Response model for transcription."""
 
@@ -64,14 +67,14 @@ class CaptureCreateResponse(CaptureResponse):
 class CaptureRetranscribeRequest(BaseModel):
     """Request to re-run STT on a capture's audio with a different model."""
 
-    model: Optional[str] = Field(None, pattern="^(base|small|medium|large|turbo|parakeet-v3)$")
+    model: Optional[str] = Field(None, pattern=STT_MODEL_PATTERN)
     language: Optional[str] = None
 
 
 class CaptureSettingsResponse(BaseModel):
     """Server-persisted defaults for the capture settings."""
 
-    stt_model: str = Field(default="turbo", pattern="^(base|small|medium|large|turbo|parakeet-v3)$")
+    stt_model: str = Field(default="turbo", pattern=STT_MODEL_PATTERN)
     language: str = Field(default="auto")
     auto_refine: bool = True
     llm_model: str = Field(default="0.6B", pattern="^(0\\.6B|1\\.7B|4B)$")
@@ -97,7 +100,7 @@ class CaptureSettingsResponse(BaseModel):
 class CaptureSettingsUpdate(BaseModel):
     """Partial update for capture settings — every field is optional."""
 
-    stt_model: Optional[str] = Field(default=None, pattern="^(base|small|medium|large|turbo|parakeet-v3)$")
+    stt_model: Optional[str] = Field(default=None, pattern=STT_MODEL_PATTERN)
     language: Optional[str] = None
     auto_refine: Optional[bool] = None
     llm_model: Optional[str] = Field(default=None, pattern="^(0\\.6B|1\\.7B|4B)$")

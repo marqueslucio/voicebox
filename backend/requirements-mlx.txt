@@ -1,4 +1,6 @@
 # Apple Silicon speech recognition
 mlx>=0.30.0
 miniaudio>=1.59
+transcribe-cpp==0.6.0
+transcribe-cpp-native==0.6.0
 # mlx-audio is installed without dependencies by the setup script.

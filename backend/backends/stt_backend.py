@@ -3,12 +3,15 @@
 import asyncio
 import shutil
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import numpy as np
 
 from ..utils.audio import STT_SAMPLE_RATE, load_audio
 from . import MODELS_BY_SIZE, model_cache_dir
 from .base import DownloadCancelled
+from .cohere_backend import MODEL_SIZE as COHERE_MODEL_SIZE
+from .cohere_backend import CohereSTTBackend
 from .parakeet_backend import MODEL_SIZE, ParakeetSTTBackend
 
 
@@ -25,6 +28,8 @@ class STTBackendRouter:
     def validate_language(model_size, language):
         if model_size == MODEL_SIZE:
             ParakeetSTTBackend.validate_language(language)
+        elif model_size == COHERE_MODEL_SIZE:
+            CohereSTTBackend.validate_language(language)
 
     def is_loaded(self):
         backend = self._backend
@@ -57,6 +62,8 @@ class STTBackendRouter:
             self._unload()
             if model_size == MODEL_SIZE:
                 backend = ParakeetSTTBackend()
+            elif model_size == COHERE_MODEL_SIZE:
+                backend = CohereSTTBackend()
             else:
                 from .mlx_backend import MLXSTTBackend
 
@@ -81,11 +88,24 @@ class STTBackendRouter:
     async def load_model(self, model_size, download_task=None):
         await self._run(self._load, model_size, download_task)
 
-    def _transcribe(self, audio, language, model_size):
+    def _transcribe(self, audio, language, model_size, cancelled=None):
         backend = self._load(model_size)
         if isinstance(audio, str):
             audio, _ = load_audio(audio, STT_SAMPLE_RATE)
+        if cancelled is not None and cancelled.is_set():
+            return ""
         return backend.transcribe(audio, language)
+
+    def _transcribe_cohere(self, audio, language, cancelled):
+        try:
+            return self._transcribe(audio, language, COHERE_MODEL_SIZE, cancelled)
+        except Exception:
+            self._unload(COHERE_MODEL_SIZE)
+            raise
+        finally:
+            # Awaiter cancellation leaves an in-flight native call on the worker.
+            if cancelled.is_set():
+                self._unload(COHERE_MODEL_SIZE)
 
     async def transcribe(
         self,
@@ -95,4 +115,12 @@ class STTBackendRouter:
     ) -> str:
         """Transcribe a local audio path or prepared 16 kHz mono samples."""
         self.validate_language(model_size, language)
-        return await self._run(self._transcribe, audio, language, model_size)
+        if model_size != COHERE_MODEL_SIZE:
+            return await self._run(self._transcribe, audio, language, model_size)
+
+        cancelled = Event()
+        try:
+            return await self._run(self._transcribe_cohere, audio, language, cancelled)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise

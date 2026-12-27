@@ -1,6 +1,6 @@
 export type WhisperModelSize = 'base' | 'small' | 'medium' | 'large' | 'turbo';
 
-export type STTModel = WhisperModelSize | 'parakeet-v3';
+export type STTModel = WhisperModelSize | 'parakeet-v3' | 'cohere-nano';
 
 /**
  * Snapshot of the accessibility-focused UI element at chord-start. Emitted

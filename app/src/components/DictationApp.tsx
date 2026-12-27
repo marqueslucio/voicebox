@@ -10,7 +10,7 @@ import { TitleBarDragRegion } from '@/components/TitleBarDragRegion';
 import { apiClient } from '@/lib/api/client';
 import type { CaptureSettings, CaptureSettingsUpdate, STTModel } from '@/lib/api/types';
 import { parseRetention } from '@/lib/retention';
-import { isSTTLanguageSupported, STT_MODEL_NAMES } from '@/lib/constants/stt';
+import { COHERE_NANO_EXTRA_LANGUAGES, getSTTLanguage, isSTTLanguageSupported, STT_MODEL_NAMES } from '@/lib/constants/stt';
 import { useCaptureRecordingSession } from '@/lib/hooks/useCaptureRecordingSession';
 import { useDictationReadiness } from '@/lib/hooks/useDictationReadiness';
 import { useChordSync } from '@/lib/hooks/useChordSync';
@@ -282,7 +282,7 @@ export function DictationApp() {
                     const model = e.target.value as STTModel;
                     update({
                       stt_model: model,
-                      language: isSTTLanguageSupported(model, language) ? language : 'auto',
+                      language: getSTTLanguage(model, language),
                     });
                   }}
                 >
@@ -295,7 +295,7 @@ export function DictationApp() {
                 Language
                 <select
                   className="mt-1 w-full rounded-lg border border-border bg-background p-2"
-                  value={language}
+                  value={sttModel === 'cohere-nano' ? getSTTLanguage(sttModel, language) : language}
                   onChange={(e) => update({ language: e.target.value })}
                 >
                   <option value="auto">Automatic</option>
@@ -303,12 +303,15 @@ export function DictationApp() {
                   <option value="en">English</option>
                   <option value="es">Spanish</option>
                   <option value="fr">French</option>
-                  {!['auto', 'de', 'en', 'es', 'fr', 'ja', 'zh', 'hi'].includes(language) && (
+                  {sttModel !== 'cohere-nano' && !['auto', 'de', 'en', 'es', 'fr', 'ja', 'zh', 'hi'].includes(language) && (
                     <option value={language}>{language}</option>
                   )}
                   {isSTTLanguageSupported(sttModel, 'ja') && <option value="ja">Japanese</option>}
                   {isSTTLanguageSupported(sttModel, 'zh') && <option value="zh">Chinese</option>}
                   {isSTTLanguageSupported(sttModel, 'hi') && <option value="hi">Hindi</option>}
+                  {sttModel === 'cohere-nano' && Array.from(COHERE_NANO_EXTRA_LANGUAGES, ([code, label]) => (
+                    <option key={code} value={code}>{label}</option>
+                  ))}
                 </select>
               </label>
               {models.isLoading && <output className="block">Loading models…</output>}
