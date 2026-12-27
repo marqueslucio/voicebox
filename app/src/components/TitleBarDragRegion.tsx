@@ -1,7 +1,13 @@
-const isWindows = navigator.userAgent.includes('Windows');
+import type { ReactNode } from 'react';
 
-export function TitleBarDragRegion() {
-  if (isWindows) return null;
-
-  return <div data-tauri-drag-region className="fixed top-0 left-0 right-0 h-12 z-[9999]" />;
+/** Title bar of the overlay window. Its left padding clears the native traffic lights. */
+export function TitleBarDragRegion({ children }: { children?: ReactNode }) {
+  return (
+    <header
+      data-tauri-drag-region
+      className="flex h-8 shrink-0 select-none items-center gap-1 pl-20 pr-1.5"
+    >
+      {children}
+    </header>
+  );
 }

@@ -1,15 +1,7 @@
-import { Keyboard } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import * as Dialog from '@radix-ui/react-dialog';
+import { type RefObject, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
 import {
   canonicalKeyFromEvent,
   displayLabelForKey,
@@ -18,173 +10,159 @@ import {
 } from '@/lib/utils/keyCodes';
 import { cn } from '@/lib/utils/cn';
 
-interface ChordPickerProps {
-  open: boolean;
-  /** Title shown in the modal — caller picks "push-to-talk" vs "toggle". */
-  title: string;
-  description?: string;
-  /** The chord currently saved, shown as the starting state. */
-  initialKeys: string[];
-  onSave: (keys: string[]) => void;
-  onCancel: () => void;
-}
-
-/**
- * Modal that captures a key chord from the browser keyboard. Tracks the
- * peak set of keys held during the session so the user can release
- * before clicking Save (otherwise they'd be saving while still holding
- * the shortcut, which is awkward).
- *
- * Browser limitation: we can only capture keys while Voicebox has key
- * focus, so the picker pulls focus to a hidden capture surface inside
- * the dialog. The actual chord runs through the Rust global hook —
- * this picker only writes the configuration the hook reads.
- */
+/** Capture the peak set in one press so the user can release before saving. */
 export function ChordPicker({
   open,
   title,
-  description,
+  triggerRef,
   initialKeys,
   onSave,
   onCancel,
-}: ChordPickerProps) {
+}: {
+  open: boolean;
+  title: string;
+  /** Gets focus back when the dialog closes. */
+  triggerRef: RefObject<HTMLButtonElement>;
+  initialKeys: string[];
+  onSave: (keys: string[]) => void;
+  onCancel: () => void;
+}) {
   const { t } = useTranslation();
-  // Currently held set, peak set captured this session, and "is the user
-  // mid-chord?". We freeze the peak when they release everything so the
-  // Save button can read a stable value.
-  const [pressed, setPressed] = useState<Set<string>>(new Set());
-  const [captured, setCaptured] = useState<string[]>(initialKeys);
-  const [unsupportedAttempt, setUnsupportedAttempt] = useState<string | null>(null);
+  const [chord, setChord] = useState({ held: [] as string[], peak: initialKeys, unsupported: '' });
   const captureRef = useRef<HTMLDivElement>(null);
 
-  // Reset every time the modal re-opens — otherwise the previous picker
-  // session's peak set leaks into the next open and confuses the user.
   useEffect(() => {
-    if (open) {
-      setPressed(new Set());
-      setCaptured(initialKeys);
-      setUnsupportedAttempt(null);
-      // Defer focus to the next paint so the dialog is mounted.
-      const timeoutId = window.setTimeout(() => captureRef.current?.focus(), 50);
-      return () => window.clearTimeout(timeoutId);
+    if (!open) return;
+    setChord({ held: [], peak: initialKeys, unsupported: '' });
+    const pendingShift = new Set<string>();
+    let unsupportedKey = false;
+
+    function capture(keys: string[]) {
+      setChord((current) => {
+        const held = sortChordKeys(new Set([...current.held, ...keys]));
+        // A fresh sequence can replace a longer saved chord.
+        const peak = !current.held.length || held.length >= current.peak.length ? held : current.peak;
+        return { held, peak, unsupported: '' };
+      });
     }
-    return;
-  }, [open, initialKeys]);
 
-  const handleKeyDown = useCallback(
-    (event: KeyboardEvent) => {
-      // Esc reaches the dialog's onOpenChange and closes the modal — let
-      // it pass through unmodified.
-      if (event.key === 'Escape') return;
-      // Tab cycles focus inside the dialog; capturing it would trap the
-      // user. Same for the dialog's own keyboard interactions.
-      if (event.key === 'Tab') return;
-
-      const canonical = canonicalKeyFromEvent(event);
-      if (!canonical) {
-        setUnsupportedAttempt(event.code || event.key || 'unknown');
-        event.preventDefault();
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.target !== captureRef.current) return;
+      if (event.key === 'Escape' || event.key === 'Tab') {
+        pendingShift.clear();
         return;
       }
 
       event.preventDefault();
+      if (event.repeat) return;
+      const key = canonicalKeyFromEvent(event);
+      if (!key) {
+        unsupportedKey = true;
+        setChord((current) => ({ ...current, unsupported: event.code || event.key || 'unknown' }));
+        return;
+      }
       event.stopPropagation();
-      setUnsupportedAttempt(null);
+      unsupportedKey = false;
+      // Wait until Shift is released or paired with a shortcut key. Shift+Tab moves focus.
+      if (key === 'ShiftLeft' || key === 'ShiftRight') {
+        pendingShift.add(key);
+        return;
+      }
+      capture([...pendingShift, key]);
+      pendingShift.clear();
+    }
 
-      setPressed((prev) => {
-        if (prev.has(canonical)) return prev;
-        const next = new Set(prev);
-        next.add(canonical);
-        setCaptured((prevCaptured) => {
-          const candidate = sortChordKeys(Array.from(next));
-          // First key in a fresh sequence replaces the peak — otherwise a
-          // user trying to swap a longer saved chord for a shorter one is
-          // stuck because their candidate never beats the seed length.
-          if (prev.size === 0) return candidate;
-          return candidate.length >= prevCaptured.length ? candidate : prevCaptured;
-        });
-        return next;
-      });
-    },
-    [],
-  );
+    function onKeyUp(event: KeyboardEvent) {
+      if (event.key === 'Escape' || event.key === 'Tab') return;
+      const key = canonicalKeyFromEvent(event);
+      if (!key) return;
+      if (event.target === captureRef.current) {
+        event.preventDefault();
+        if (unsupportedKey) {
+          pendingShift.delete(key);
+        } else if (pendingShift.size) {
+          capture([...pendingShift]);
+          pendingShift.clear();
+        }
+      }
+      setChord((current) => current.held.includes(key)
+        ? { ...current, held: current.held.filter((held) => held !== key) }
+        : current);
+    }
 
-  const handleKeyUp = useCallback((event: KeyboardEvent) => {
-    if (event.key === 'Escape' || event.key === 'Tab') return;
-    const canonical = canonicalKeyFromEvent(event);
-    if (!canonical) return;
-    event.preventDefault();
-    setPressed((prev) => {
-      if (!prev.has(canonical)) return prev;
-      const next = new Set(prev);
-      next.delete(canonical);
-      return next;
-    });
-  }, []);
-
-  // Wire global listeners only while open. Capture phase so Voicebox's
-  // own command palette / global shortcuts don't swallow the chord first.
-  useEffect(() => {
-    if (!open) return;
-    window.addEventListener('keydown', handleKeyDown, true);
-    window.addEventListener('keyup', handleKeyUp, true);
+    const clearPendingShift = () => pendingShift.clear();
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('blur', clearPendingShift, true);
     return () => {
-      window.removeEventListener('keydown', handleKeyDown, true);
-      window.removeEventListener('keyup', handleKeyUp, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('blur', clearPendingShift, true);
     };
-  }, [open, handleKeyDown, handleKeyUp]);
+  }, [open, initialKeys]);
 
-  const displayKeys = pressed.size > 0
-    ? sortChordKeys(Array.from(pressed))
-    : captured;
-
-  const canSave = captured.length > 0;
+  const { held, peak, unsupported } = chord;
+  const displayKeys = held.length ? held : peak;
 
   return (
-    <Dialog open={open} onOpenChange={(next) => { if (!next) onCancel(); }}>
-      <DialogContent className="sm:max-w-md">
-        <DialogHeader>
-          <DialogTitle>{title}</DialogTitle>
-          {description ? <DialogDescription>{description}</DialogDescription> : null}
-        </DialogHeader>
-
-        <div
-          ref={captureRef}
-          tabIndex={-1}
-          className="rounded-lg border border-border bg-muted/30 p-6 outline-none focus:ring-2 focus:ring-accent"
+    <Dialog.Root open={open} onOpenChange={(next) => { if (!next) onCancel(); }}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/40" />
+        <Dialog.Content
+          onOpenAutoFocus={(event) => {
+            if (!captureRef.current) return;
+            event.preventDefault();
+            captureRef.current.focus();
+          }}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            triggerRef.current?.focus();
+          }}
+          aria-describedby={undefined}
+          className="fixed left-1/2 top-1/2 z-50 grid max-h-[calc(100vh-1.5rem)] w-[calc(100%-1.5rem)] max-w-sm -translate-x-1/2 -translate-y-1/2 gap-3 overflow-y-auto rounded-lg border bg-background p-4 text-[13px] shadow-lg"
         >
-          <div className="flex flex-col items-center gap-3">
-            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              <Keyboard className="h-3.5 w-3.5" />
-              {pressed.size > 0 ? t('captures.chord.capturing') : t('captures.chord.pressShortcut')}
-            </div>
-            <div className="flex flex-wrap items-center justify-center gap-1.5 min-h-[2.5rem]">
-              {displayKeys.length === 0 ? (
-                <span className="text-sm text-muted-foreground italic">
-                  {t('captures.chord.noKeys')}
-                </span>
-              ) : (
-                displayKeys.map((k) => <ChordKey key={k} name={k} />)
-              )}
-            </div>
-            {unsupportedAttempt ? (
-              <p className="text-xs text-destructive">
-                {t('captures.chord.unsupported', { key: unsupportedAttempt })}
-              </p>
-            ) : null}
-          </div>
-        </div>
+          <Dialog.Title className="font-semibold">{title}</Dialog.Title>
 
-        <DialogFooter>
-          <Button variant="outline" onClick={onCancel}>
-            {t('common.cancel')}
-          </Button>
-          <Button onClick={() => onSave(captured)} disabled={!canSave}>
-            {t('common.save')}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+          {/* biome-ignore lint/a11y/useSemanticElements: Shortcut input records key codes and displays them as individual keycaps. */}
+          <div
+            ref={captureRef}
+            role="textbox"
+            aria-label={t('captures.chord.pressShortcut')}
+            tabIndex={0}
+            className="rounded-md bg-muted p-3 outline-none focus:ring-2 focus:ring-ring"
+          >
+            <div className="flex flex-col items-center gap-2 text-center">
+              <div className="text-xs text-muted-foreground">
+                {held.length > 0 ? t('captures.chord.capturing') : t('captures.chord.pressShortcut')}
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-1.5 min-h-[2.5rem]">
+                {displayKeys.length === 0 ? (
+                  <span className="text-muted-foreground">
+                    {t('captures.chord.noKeys')}
+                  </span>
+                ) : (
+                  displayKeys.map((k) => <ChordKey key={k} name={k} />)
+                )}
+              </div>
+              {unsupported ? (
+                <p className="text-xs text-destructive">
+                  {t('captures.chord.unsupported', { key: unsupported })}
+                </p>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" onClick={onCancel}>
+              {t('common.cancel')}
+            </Button>
+            <Button onClick={() => onSave(peak)} disabled={!peak.length || !!unsupported}>
+              {t('common.save')}
+            </Button>
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }
 
@@ -194,13 +172,12 @@ function ChordKey({ name }: { name: string }) {
     <span
       className={cn(
         'relative inline-flex items-center justify-center h-8 min-w-[2rem] px-2',
-        'rounded-md border border-border bg-background font-mono text-sm font-medium',
-        'shadow-sm text-foreground',
+        'rounded-md border border-border bg-background text-[13px] font-medium',
       )}
     >
       {displayLabelForKey(name)}
       {side ? (
-        <span className="absolute -top-1 -right-1 h-3.5 min-w-[0.875rem] px-0.5 rounded-sm bg-accent text-[8px] font-bold leading-none flex items-center justify-center text-accent-foreground">
+        <span className="absolute -top-1 -right-1 h-3.5 min-w-[0.875rem] px-0.5 rounded-sm bg-foreground text-[9px] font-medium leading-none flex items-center justify-center text-background">
           {side}
         </span>
       ) : null}

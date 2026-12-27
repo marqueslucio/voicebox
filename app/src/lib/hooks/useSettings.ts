@@ -26,7 +26,6 @@ export function useCaptureSettings() {
 
   return {
     settings: query.data,
-    isLoading: query.isLoading,
     isError: query.isError,
     saveError: mutation.error,
     resetSaveError: mutation.reset,

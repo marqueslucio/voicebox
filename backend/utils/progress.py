@@ -40,7 +40,7 @@ class ProgressManager:
             listeners = list(self._listeners.get(name, []))
         for loop, queue in listeners:
             try:
-                loop.call_soon_threadsafe(self._enqueue, queue, data.copy())
+                loop.call_soon_threadsafe(self._enqueue, queue, data)
             except RuntimeError:
                 pass
 
@@ -96,6 +96,7 @@ class ProgressManager:
     def mark_complete(self, model_name):
         data = self.get_progress(model_name)
         if data:
+            data.pop('error', None)
             data.update(status='complete', progress=100.0)
             self._publish(data)
 
@@ -107,11 +108,8 @@ class ProgressManager:
         self._publish(data)
 
 
-_progress_manager = None
+_progress_manager = ProgressManager()
 
 
 def get_progress_manager():
-    global _progress_manager
-    if _progress_manager is None:
-        _progress_manager = ProgressManager()
     return _progress_manager

@@ -38,6 +38,12 @@ args = [
     "--hidden-import", "mlx_audio.stt.models.whisper",
     "--hidden-import", "backend.backends.mlx_backend",
     "--hidden-import", "backend.backends.parakeet_backend",
+    # Native provider discovery uses distribution metadata and imports the entry point at runtime.
+    "--hidden-import", "transcribe_cpp_native",
+    "--copy-metadata", "transcribe-cpp",
+    "--copy-metadata", "transcribe-cpp-native",
+    "--collect-binaries", "transcribe_cpp_native",
+    "--collect-data", "transcribe_cpp_native",
     "--hidden-import", "mlx_audio.stt",
     "--hidden-import", "miniaudio",
     "--copy-metadata", "transformers",

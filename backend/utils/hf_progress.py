@@ -54,12 +54,3 @@ class HFProgressTracker:
         finally:
             tqdm.update = original
             tqdm.__init__ = original_init_descriptor
-
-
-def create_hf_progress_callback(model_name, progress_manager):
-    def callback(downloaded, total, filename=''):
-        progress_manager.update_progress(
-            model_name=model_name, current=downloaded, total=total,
-            filename=filename or '', status='downloading',
-        )
-    return callback

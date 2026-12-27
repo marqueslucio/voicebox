@@ -1,11 +1,10 @@
-import { useServerStore } from '@/stores/serverStore';
+import { serverUrl } from './server';
 import type {
   CaptureCreateResponse,
   CaptureListResponse,
   CaptureReadinessResponse,
   CaptureSettings,
   CaptureSettingsUpdate,
-  CaptureSource,
   ModelStatusListResponse,
 } from './types';
 
@@ -16,11 +15,8 @@ function detail(value: unknown, fallback: string): string {
 }
 
 class ApiClient {
-  private getBaseUrl() {
-    return useServerStore.getState().serverUrl;
-  }
   private async request<T>(path: string, options?: RequestInit): Promise<T> {
-    const response = await fetch(`${this.getBaseUrl()}${path}`, {
+    const response = await fetch(`${serverUrl}${path}`, {
       ...options,
       headers: { ...(typeof options?.body === 'string' ? { 'Content-Type': 'application/json' } : {}), ...options?.headers },
     });
@@ -30,16 +26,13 @@ class ApiClient {
     }
     return response.json();
   }
-  listCaptures(limit = 50, offset = 0) {
-    return this.request<CaptureListResponse>(`/captures?limit=${limit}&offset=${offset}`);
+  listCaptures(limit = 50, offset = 0, options?: { signal?: AbortSignal }) {
+    return this.request<CaptureListResponse>(`/captures?limit=${limit}&offset=${offset}`, options);
   }
-  async createCapture(
-    file: File,
-    options: { source: CaptureSource },
-  ): Promise<CaptureCreateResponse> {
+  createCapture(file: File) {
     const body = new FormData();
     body.append('file', file);
-    body.append('source', options.source);
+    body.append('source', 'dictation');
     return this.request<CaptureCreateResponse>('/captures', { method: 'POST', body });
   }
   getCaptureSettings() {

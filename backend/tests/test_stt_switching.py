@@ -5,7 +5,7 @@ import ctypes
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -22,12 +22,13 @@ from backend.backends.parakeet_backend import (
 )
 from backend.backends.stt_backend import STTBackendRouter
 from backend.models import CaptureRetranscribeRequest, CaptureSettingsUpdate
-from backend.services.transcribe import resolve_transcription_settings
+from backend.services.settings import resolve_transcription_settings
 
 
 def test_switching_serializes_inference_and_unload():
     active = set()
     entered, release = threading.Event(), threading.Event()
+    worker_ids = set()
 
     class FakeBackend:
         validate_language = staticmethod(ParakeetSTTBackend.validate_language)
@@ -38,42 +39,45 @@ def test_switching_serializes_inference_and_unload():
         def is_loaded(self):
             return self.model_size in active
 
-        async def load_model_async(self, model_size):
-            assert not (active - {model_size}), "previous weights must be released first"
-            active.add(model_size)
+        def load_model(self, download_task):
+            worker_ids.add(threading.get_ident())
+            assert not (active - {self.model_size}), "previous weights must be released first"
+            active.add(self.model_size)
 
-        async def transcribe(self, path, language, model_size):
-            await self.load_model_async(model_size)
-            if path == "slow.wav":
+        def transcribe(self, audio, language):
+            worker_ids.add(threading.get_ident())
+            if audio == "slow.wav":
                 entered.set()
                 assert release.wait(5)
                 assert self.is_loaded(), "unload must wait until inference ends"
-            return f"{model_size}:{language}"
+            return f"{self.model_size}:{language}"
 
         def unload_model(self):
+            worker_ids.add(threading.get_ident())
             active.discard(self.model_size)
 
     router = STTBackendRouter()
     with (
         patch("backend.backends.stt_backend.ParakeetSTTBackend", FakeBackend),
-        patch("backend.backends.stt_backend.get_backend_type", return_value="mlx"),
         patch("backend.backends.mlx_backend.MLXSTTBackend", FakeBackend),
+        patch("backend.backends.stt_backend.load_audio", side_effect=lambda path, rate: (path, rate)),
     ):
         assert asyncio.run(router.transcribe("file.wav", "de", "turbo")) == "turbo:de"
         assert asyncio.run(router.transcribe("file.wav", None, MODEL_SIZE)) == f"{MODEL_SIZE}:None"
         assert active == {MODEL_SIZE}
-        assert router.unload_model("turbo") is False
+        assert asyncio.run(router.unload_model("turbo")) is False
         assert active == {MODEL_SIZE}
         with ThreadPoolExecutor(max_workers=2) as pool:
             infer = pool.submit(asyncio.run, router.transcribe("slow.wav", "de", "turbo"))
             assert entered.wait(5)
-            unload = pool.submit(router.unload_model, "turbo")
+            unload = pool.submit(asyncio.run, router.unload_model("turbo"))
             assert not unload.done()
             release.set()
             assert infer.result(timeout=5) == "turbo:de"
             assert unload.result(timeout=5) is True
         assert not router.is_loaded()
         assert not active
+        assert len(worker_ids) == 1
 
 
 def test_parakeet_contract_and_language_validation():
@@ -113,19 +117,46 @@ def test_cancelled_queued_load_never_switches_models():
     router = STTBackendRouter()
     tm = TaskManager()
     task = tm.start_download("parakeet-tdt-0.6b-v3")
+    entered, release = threading.Event(), threading.Event()
+
+    def hold_worker():
+        entered.set()
+        assert release.wait(5)
+
+    worker = router._worker.submit(hold_worker)
     with ThreadPoolExecutor(max_workers=1) as pool, patch.object(router, "_select") as select:
-        with router._lock:
-            queued = pool.submit(asyncio.run, router.load_model_async(MODEL_SIZE, download_task=task))
+        try:
+            assert entered.wait(5)
+            queued = pool.submit(asyncio.run, router.load_model(MODEL_SIZE, download_task=task))
             tm.cancel_download(task.model_name)
+        finally:
+            release.set()
+        worker.result(timeout=5)
         with pytest.raises(DownloadCancelled):
             queued.result(timeout=5)
         select.assert_not_called()
         assert not router.is_loaded()
 
 
-def test_cancel_during_transfer_prevents_native_create(tmp_path):
-    from unittest.mock import Mock
+def test_cancel_during_model_switch_skips_engine_load():
+    from backend.backends.base import DownloadCancelled
+    from backend.utils.tasks import DownloadTask
 
+    router = STTBackendRouter()
+    task = DownloadTask("parakeet-tdt-0.6b-v3")
+    backend = Mock()
+
+    def select(_):
+        task.cancelled.set()
+        return backend
+
+    with patch.object(router, "_select", side_effect=select):
+        with pytest.raises(DownloadCancelled):
+            asyncio.run(router.load_model(MODEL_SIZE, download_task=task))
+    backend.load_model.assert_not_called()
+
+
+def test_cancel_during_transfer_prevents_native_create(tmp_path):
     from backend.backends.base import DownloadCancelled
     from backend.utils.tasks import TaskManager
 
@@ -133,7 +164,6 @@ def test_cancel_during_transfer_prevents_native_create(tmp_path):
     task = tm.start_download("parakeet-tdt-0.6b-v3")
     entered, release = threading.Event(), threading.Event()
     backend = ParakeetSTTBackend()
-    backend._download_task = task
     backend._library = SimpleNamespace(nemo_speech_asr_create=Mock())
 
     def download(*args, **kwargs):
@@ -147,7 +177,7 @@ def test_cancel_during_transfer_prevents_native_create(tmp_path):
         patch("huggingface_hub.hf_hub_download", side_effect=download),
         ThreadPoolExecutor(max_workers=1) as pool,
     ):
-        attempt = pool.submit(backend._load_model_sync)
+        attempt = pool.submit(backend.load_model, task)
         try:
             assert entered.wait(5)
             assert tm.cancel_download(task.model_name)
@@ -170,10 +200,8 @@ def test_parakeet_cache_criterion_is_shared():
     cfg = get_model_config("parakeet-tdt-0.6b-v3")
     with patch.object(ParakeetSTTBackend, "_cached_path", return_value=None):
         assert not check_model_cached(cfg)
-        assert not STTBackendRouter()._is_model_cached(MODEL_SIZE)
     with patch.object(ParakeetSTTBackend, "_cached_path", return_value="verified-pinned-file.gguf"):
         assert check_model_cached(cfg)
-        assert STTBackendRouter()._is_model_cached(MODEL_SIZE)
 
 
 def test_already_cancelled_load_does_not_recreate_progress():
@@ -195,3 +223,37 @@ def test_already_cancelled_load_does_not_recreate_progress():
         assert pm.get_progress(task.model_name) is None
         assert pm.get_all_active() == []
         assert tm.get_active_downloads() == []
+
+
+def test_cancel_after_native_create_destroys_unpublished_handle(tmp_path):
+    import hashlib
+
+    from backend.backends.base import DownloadCancelled
+    from backend.backends import parakeet_backend
+    from backend.utils.tasks import TaskManager
+
+    manager = TaskManager()
+    task = manager.start_download(parakeet_backend.MODEL_NAME)
+    weights = tmp_path / "weights.gguf"
+    payload = b"test weights"
+    weights.write_bytes(payload)
+
+    def create(_config, handle):
+        ctypes.cast(handle, ctypes.POINTER(ctypes.c_void_p))[0] = 123
+        manager.cancel_download(task.model_name)
+        return 0
+
+    backend = ParakeetSTTBackend()
+    backend._library = SimpleNamespace(
+        nemo_speech_asr_create=create,
+        nemo_speech_asr_destroy=Mock(),
+    )
+    with (
+        patch.object(backend, "_cached_path", return_value=weights),
+        patch.object(parakeet_backend, "MODEL_SHA256", hashlib.sha256(payload).hexdigest()),
+        patch("backend.backends.base.get_task_manager", return_value=manager),
+        pytest.raises(DownloadCancelled),
+    ):
+        backend.load_model(task)
+    backend._library.nemo_speech_asr_destroy.assert_called_once()
+    assert not backend.is_loaded()

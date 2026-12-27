@@ -1,40 +1,12 @@
 //! Writes completed dictation to the macOS clipboard.
 
-#[cfg(target_os = "macos")]
-use objc::runtime::Object;
-#[cfg(target_os = "macos")]
 use objc::{class, msg_send, sel, sel_impl};
+use objc::{rc::autoreleasepool, runtime::Object};
 
-#[cfg(target_os = "macos")]
 type Id = *mut Object;
-
-/// RAII wrapper so the pool drains even on early return / `?` propagation.
-#[cfg(target_os = "macos")]
-struct AutoreleasePool {
-    pool: Id,
-}
-
-#[cfg(target_os = "macos")]
-impl AutoreleasePool {
-    unsafe fn new() -> Self {
-        let pool: Id = msg_send![class!(NSAutoreleasePool), alloc];
-        let pool: Id = msg_send![pool, init];
-        Self { pool }
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for AutoreleasePool {
-    fn drop(&mut self) {
-        unsafe {
-            let _: () = msg_send![self.pool, drain];
-        }
-    }
-}
 
 /// Build an autoreleased `NSString` from a Rust `&str` without scanning for
 /// interior nulls (which is what `initWithUTF8String:` would require).
-#[cfg(target_os = "macos")]
 unsafe fn ns_string(s: &str) -> Id {
     // NSUTF8StringEncoding = 4.
     let obj: Id = msg_send![class!(NSString), alloc];
@@ -48,7 +20,6 @@ unsafe fn ns_string(s: &str) -> Id {
     obj
 }
 
-#[cfg(target_os = "macos")]
 unsafe fn general_pasteboard() -> Result<Id, String> {
     let pb: Id = msg_send![class!(NSPasteboard), generalPasteboard];
     if pb.is_null() {
@@ -58,8 +29,7 @@ unsafe fn general_pasteboard() -> Result<Id, String> {
 }
 
 pub fn write_text(text: &str) -> Result<i64, String> {
-    unsafe {
-        let _pool = AutoreleasePool::new();
+    autoreleasepool(|| unsafe {
         let pb = general_pasteboard()?;
         let _new_count: i64 = msg_send![pb, clearContents];
 
@@ -74,14 +44,13 @@ pub fn write_text(text: &str) -> Result<i64, String> {
 
         let after: i64 = msg_send![pb, changeCount];
         Ok(after)
-    }
+    })
 }
 
 pub fn change_count() -> Result<i64, String> {
-    unsafe {
-        let _pool = AutoreleasePool::new();
+    autoreleasepool(|| unsafe {
         let pb = general_pasteboard()?;
         let count: i64 = msg_send![pb, changeCount];
         Ok(count)
-    }
+    })
 }

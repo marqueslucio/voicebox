@@ -1,22 +1,17 @@
 import { useEffect } from 'react';
-import { useUIStore } from '@/stores/uiStore';
+import { readPreference } from '@/lib/preferences';
 
 export function useThemeSync() {
-  const theme = useUIStore((s) => s.theme);
-
   useEffect(() => {
-    if (theme !== 'system') {
-      document.documentElement.classList.toggle('dark', theme === 'dark');
-      return;
-    }
-
-    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const theme = readPreference('voicebox-ui', 'theme') ?? 'system';
+    const scheme = window.matchMedia('(prefers-color-scheme: dark)');
     const apply = () => {
-      document.documentElement.classList.toggle('dark', mq.matches);
+      document.documentElement.classList.toggle('dark', theme === 'system' ? scheme.matches : theme === 'dark');
     };
-
     apply();
-    mq.addEventListener('change', apply);
-    return () => mq.removeEventListener('change', apply);
-  }, [theme]);
+    if (theme === 'system') {
+      scheme.addEventListener('change', apply);
+      return () => scheme.removeEventListener('change', apply);
+    }
+  }, []);
 }

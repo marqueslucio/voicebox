@@ -2,18 +2,12 @@
 Shared cache and download-progress utilities for speech recognition.
 """
 
-import logging
 import json
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Optional
-
-
 from ..utils.progress import get_progress_manager
-from ..utils.hf_progress import HFProgressTracker, create_hf_progress_callback
+from ..utils.hf_progress import HFProgressTracker
 from ..utils.tasks import get_task_manager
-
-logger = logging.getLogger(__name__)
 
 
 def cached_whisper_path(hf_repo: str) -> Path | None:
@@ -51,10 +45,6 @@ def cached_whisper_path(hf_repo: str) -> Path | None:
         return None
 
 
-def is_model_cached(hf_repo: str) -> bool:
-    return cached_whisper_path(hf_repo) is not None
-
-
 class DownloadCancelled(RuntimeError):
     """A transfer was explicitly cancelled by its user."""
 
@@ -63,50 +53,42 @@ class DownloadCancelled(RuntimeError):
 def model_load_progress(
     model_name: str,
     is_cached: bool,
-    filter_non_downloads: Optional[bool] = None,
     download_task=None,
 ):
     """Track model download progress and yield a cancellation checker."""
-    if filter_non_downloads is None:
-        filter_non_downloads = is_cached
-
     progress_manager = get_progress_manager()
     task_manager = get_task_manager()
 
-    if download_task is None and (not is_cached or task_manager.is_download_active(model_name)):
-        download_task = task_manager.start_download(model_name)
+    if download_task is None:
+        download_task = task_manager.start_download(model_name, only_if_present=is_cached)
+    if download_task is None:
+        yield lambda: None
+        return
 
     def check_cancelled():
-        if download_task is not None and download_task.cancelled.is_set():
+        if download_task.cancelled.is_set():
             raise DownloadCancelled("Model download cancelled")
 
-    check_cancelled()
-    report_progress = create_hf_progress_callback(model_name, progress_manager)
-
     def progress_callback(current, total, filename=""):
-        check_cancelled()
-        report_progress(current, total, filename)
+        with task_manager.publishing(download_task) as current_attempt:
+            if not current_attempt:
+                raise DownloadCancelled("Model download cancelled")
+            progress_manager.update_progress(model_name, current, total, filename)
 
-    tracker = HFProgressTracker(progress_callback, filter_non_downloads=filter_non_downloads)
-
-    with tracker.patch_download() if not is_cached else nullcontext():
+    check_cancelled()
+    tracker = nullcontext() if is_cached else HFProgressTracker(progress_callback).patch_download()
+    with tracker:
         if not is_cached:
-            progress_manager.update_progress(
-                model_name=model_name, current=0, total=0,
-                filename="Connecting to HuggingFace...", status="downloading",
-            )
+            progress_callback(0, 0, "Connecting to HuggingFace...")
         try:
             check_cancelled()
             yield check_cancelled
             check_cancelled()
         except DownloadCancelled:
             raise
-        except Exception as e:
-            check_cancelled()
-            progress_manager.mark_error(model_name, str(e))
-            task_manager.error_download(model_name, str(e), download_task)
+        except Exception as exc:
+            task_manager.finish_download(download_task, progress_manager, error=str(exc))
             raise
         else:
-            if not is_cached or download_task is not None:
-                progress_manager.mark_complete(model_name)
-                task_manager.complete_download(model_name, download_task)
+            if not task_manager.finish_download(download_task, progress_manager):
+                raise DownloadCancelled("Model download cancelled")

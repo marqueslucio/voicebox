@@ -1,6 +1,5 @@
 """Parakeet v3 Q8 via the stable NeMo Speech C ABI (Metal on Apple Silicon)."""
 
-import asyncio
 import ctypes as ct
 import hashlib
 import logging
@@ -8,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..utils.audio import load_audio
+from ..utils.audio import STT_SAMPLE_RATE
 from .base import model_load_progress
 
 logger = logging.getLogger(__name__)
@@ -21,33 +20,7 @@ MODEL_FILENAME = "parakeet-tdt-0.6b-v3.q8_0.gguf"
 MODEL_BYTES = 713975456
 MODEL_SHA256 = "e3880d0aaaaf2c308ea2c35016b2b895c423eb3fda924c1b463d1c19b7f4d32e"
 LANGUAGES = frozenset(
-    [
-        "bg",
-        "hr",
-        "cs",
-        "da",
-        "nl",
-        "en",
-        "et",
-        "fi",
-        "fr",
-        "de",
-        "el",
-        "hu",
-        "it",
-        "lv",
-        "lt",
-        "mt",
-        "pl",
-        "pt",
-        "ro",
-        "ru",
-        "sk",
-        "sl",
-        "es",
-        "sv",
-        "uk",
-    ]
+    "bg hr cs da nl en et fi fr de el hu it lv lt mt pl pt ro ru sk sl es sv uk".split()
 )
 
 
@@ -93,9 +66,7 @@ class _RecognitionOptions(ct.Structure):
 
 class ParakeetSTTBackend:
     def __init__(self):
-        self.model_size = MODEL_SIZE
         self._library = None
-        self._download_task = None
         self._recognizer = ct.c_void_p()
 
     @staticmethod
@@ -114,9 +85,6 @@ class ParakeetSTTBackend:
         if isinstance(path, str) and Path(path).is_file() and Path(path).stat().st_size == MODEL_BYTES:
             return path
         return None
-
-    def _is_model_cached(self, model_size=None):
-        return model_size in (None, MODEL_SIZE) and self._cached_path() is not None
 
     def is_loaded(self):
         return bool(self._recognizer.value)
@@ -156,47 +124,37 @@ class ParakeetSTTBackend:
             message = self._library.nemo_speech_asr_last_error()
             raise RuntimeError(message.decode("utf-8", errors="replace") if message else "Parakeet inference failed")
 
-    async def load_model_async(self, model_size=None):
-        if model_size not in (None, MODEL_SIZE):
-            raise ValueError(f"Invalid Parakeet model: {model_size}")
-        await asyncio.to_thread(self._load_model_sync)
-
-    load_model = load_model_async
-
-    def _load_model_sync(self):
+    def load_model(self, download_task=None):
         if self.is_loaded():
             return
-        with model_load_progress(
-            MODEL_NAME, self._is_model_cached(), download_task=self._download_task
-        ) as check_cancelled:
-            if self._library is None:
-                self._load_library()
-            check_cancelled()
-            path = self._cached_path()
-            if path is None:
-                from huggingface_hub import hf_hub_download
-
-                path = hf_hub_download(HF_REPO, MODEL_FILENAME, revision=MODEL_REVISION)
-            check_cancelled()
-            with open(path, "rb") as weights:
-                if hashlib.file_digest(weights, "sha256").hexdigest() != MODEL_SHA256:
-                    raise ValueError(
-                        "Parakeet Q8 weights are incomplete or corrupt. Delete and download this model again."
-                    )
-            check_cancelled()
-            backend = _BackendConfig(ct.sizeof(_BackendConfig), 0)
-            model = _ModelConfig(ct.sizeof(_ModelConfig), str(path).encode(), None)
-            config = _RecognizerConfig()
-            config.size, config.backend, config.model = ct.sizeof(config), ct.pointer(backend), ct.pointer(model)
-            handle = ct.c_void_p()
-            try:
-                self._check(self._library.nemo_speech_asr_create(ct.byref(config), ct.byref(handle)))
+        path = self._cached_path()
+        handle = ct.c_void_p()
+        try:
+            with model_load_progress(MODEL_NAME, path is not None, download_task=download_task) as check_cancelled:
+                if self._library is None:
+                    self._load_library()
                 check_cancelled()
-            except Exception:
-                if handle.value:
-                    self._library.nemo_speech_asr_destroy(handle)
-                raise
-            self._recognizer = handle
+                if path is None:
+                    from huggingface_hub import hf_hub_download
+
+                    path = hf_hub_download(HF_REPO, MODEL_FILENAME, revision=MODEL_REVISION)
+                check_cancelled()
+                with open(path, "rb") as weights:
+                    if hashlib.file_digest(weights, "sha256").hexdigest() != MODEL_SHA256:
+                        raise ValueError(
+                            "Parakeet Q8 weights are incomplete or corrupt. Delete and download this model again."
+                        )
+                check_cancelled()
+                backend = _BackendConfig(ct.sizeof(_BackendConfig), 0)
+                model = _ModelConfig(ct.sizeof(_ModelConfig), str(path).encode(), None)
+                config = _RecognizerConfig()
+                config.size, config.backend, config.model = ct.sizeof(config), ct.pointer(backend), ct.pointer(model)
+                self._check(self._library.nemo_speech_asr_create(ct.byref(config), ct.byref(handle)))
+        except Exception:
+            if handle.value:
+                self._library.nemo_speech_asr_destroy(handle)
+            raise
+        self._recognizer = handle
         logger.info("Parakeet v3 Q8 loaded via native Metal")
 
     def unload_model(self):
@@ -205,13 +163,7 @@ class ParakeetSTTBackend:
             self._recognizer = ct.c_void_p()
             logger.info("Parakeet v3 unloaded")
 
-    async def transcribe(self, audio_path, language=None, model_size=None):
-        self.validate_language(language)
-        await self.load_model_async(model_size)
-        return await asyncio.to_thread(self._transcribe_sync, audio_path, language)
-
-    def _transcribe_sync(self, audio_path, language):
-        audio, rate = load_audio(audio_path, sample_rate=16000)
+    def transcribe(self, audio, language=None):
         audio = np.ascontiguousarray(audio, dtype=np.float32)
         if audio.ndim != 1 or not audio.size or not np.isfinite(audio).all():
             raise ValueError("Audio must contain non-empty, finite mono samples")
@@ -227,7 +179,7 @@ class ParakeetSTTBackend:
                     ct.byref(options),
                     audio.ctypes.data_as(ct.POINTER(ct.c_float)),
                     audio.size,
-                    rate,
+                    STT_SAMPLE_RATE,
                     ct.byref(result),
                 )
             )

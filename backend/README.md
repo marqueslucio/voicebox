@@ -1,6 +1,6 @@
 # Voicebox dictation server
 
-The macOS app starts a local FastAPI server on port 17495. Whisper runs through MLX and Parakeet v3 Q8 uses the native NeMo Speech library. Both run on Apple Silicon. Switching models unloads the previous recognizer.
+The macOS app starts a local FastAPI server on port 17495. On Apple Silicon, Whisper runs through MLX, Parakeet v3 Q8 uses the native NeMo Speech library, and Cohere Transcribe 2 Nano (Q4) uses transcribe.cpp with Metal. Switching models unloads the previous recognizer.
 
 ## Development
 
@@ -23,4 +23,4 @@ The server initializes `voicebox.db` and stores recordings under `captures/` in 
 
 ## Packaging
 
-`scripts/build-server.sh` builds the Apple Silicon sidecar from `backend/venv/bin/python` or the interpreter named by `VOICEBOX_PYTHON`. PyInstaller includes the native runtime and a compressed MLX Metal library. The server expands that library inside its temporary runtime directory. Models stay in the existing cache. See [development instructions](../docs/DEVELOPMENT.md).
+`scripts/build-server.sh` builds the Apple Silicon sidecar from `backend/venv/bin/python` or the interpreter named by `VOICEBOX_PYTHON`. PyInstaller includes the NeMo and transcribe.cpp runtimes, the transcribe.cpp provider metadata and licenses, and a compressed MLX Metal library. The first Whisper load expands the library in the temporary runtime directory. Models stay in the existing cache. See [development instructions](../docs/DEVELOPMENT.md).

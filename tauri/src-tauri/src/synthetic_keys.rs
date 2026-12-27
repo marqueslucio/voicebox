@@ -1,42 +1,8 @@
-//! Synthetic keyboard event posting for the auto-paste pipeline.
-//!
-//! `send_paste` fires the four-event paste sequence onto the OS input
-//! pipeline so the focused app performs its native paste action against
-//! whatever the clipboard module has just staged.
-//!
-//! - **macOS** — Cmd down (`flagsChanged`), V down, V up (both with the
-//!   Cmd flag), Cmd up (`flagsChanged`, flags cleared) via `CGEventPost`
-//!   at `kCGHIDEventTap`. The modifier transitions are typed
-//!   `flagsChanged` to match hardware — Electron/Chromium only feeds
-//!   `flagsChanged` into its tracked modifier state and drops the paste
-//!   otherwise (see the note in [`paste_events`]).
-//!   Accessibility permission is load-bearing: without it the system
-//!   swallows the events silently, so callers must gate on
-//!   [`crate::accessibility::is_trusted`].
-//! - **Windows** — Ctrl down, V down, V up, Ctrl up via `SendInput`. No
-//!   permission gate, but UAC/UIPI blocks delivery into elevated target
-//!   windows when we run non-elevated — nothing we can do short of also
-//!   running elevated.
-//!
-//! On macOS the V keycode is resolved per-layout by
-//! [`crate::keyboard_layout`] — Cmd+V is matched against the layout-
-//! translated character via NSMenu key equivalents, so hardcoding
-//! `kVK_ANSI_V` (the QWERTY V position) would fire Cmd+. on Dvorak. The
-//! resolved keycode is read once per paste from an atomic; the cache is
-//! primed at startup and refreshed on layout change.
-//!
-//! Windows hardcodes `VK_V`. `SendInput` with `wVk = VK_V` makes the
-//! target receive `WM_KEYDOWN` with `wParam = VK_V` regardless of the
-//! active layout, and most Windows apps treat that as Ctrl+V (the same
-//! reason `Send "^v"` works in AutoHotkey on Dvorak Windows).
+//! Post a layout-aware Cmd+V, gated by Accessibility in the caller.
 
-#[cfg(target_os = "macos")]
-use std::ffi::c_void;
+use core_foundation_sys::base::CFRelease;
 
-#[cfg(target_os = "macos")]
 mod ffi {
-    use std::ffi::c_void;
-
     #[repr(C)]
     pub struct CGEvent {
         _opaque: [u8; 0],
@@ -87,17 +53,11 @@ mod ffi {
         pub fn CGEventSetType(event: CGEventRef, event_type: CGEventType);
         pub fn CGEventPost(tap: CGEventTapLocation, event: CGEventRef);
     }
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        pub fn CFRelease(cf: *const c_void);
-    }
 }
 
 /// One event of the synthetic paste sequence. `flags_changed` marks the
 /// modifier transitions that must be posted as `kCGEventFlagsChanged`
 /// instead of keyDown/keyUp.
-#[cfg(target_os = "macos")]
 struct PasteEvent {
     key: ffi::CGKeyCode,
     down: bool,
@@ -105,21 +65,10 @@ struct PasteEvent {
     flags_changed: bool,
 }
 
-#[cfg(target_os = "macos")]
 fn paste_events(v_keycode: ffi::CGKeyCode) -> [PasteEvent; 4] {
     use ffi::*;
 
-    // The Cmd transitions must be `flagsChanged` events carrying the
-    // resulting modifier state — that is what real hardware produces for a
-    // pure modifier press, and it's the only event type Chromium/Electron
-    // feeds into its tracked modifier state. Posting Cmd as a plain
-    // keyDown (even with the Command flag set on the event) leaves that
-    // tracker showing "Command up", so the following V matches neither the
-    // Cmd+V accelerator nor plain-text insertion and Electron drops it
-    // silently. AppKit reads the V event's own flags and pastes
-    // regardless, which is why native apps (TextEdit) worked while every
-    // Electron target (Slack, VS Code, Claude, ChatGPT) silently no-op'd
-    // — verified empirically on 2026-07-30.
+    // Chromium/Electron only updates its modifier state on flagsChanged.
     [
         PasteEvent {
             key: KEYCODE_LEFT_CMD,
@@ -148,13 +97,7 @@ fn paste_events(v_keycode: ffi::CGKeyCode) -> [PasteEvent; 4] {
     ]
 }
 
-/// Post the four-event Cmd+V sequence to the HID event tap.
-///
-/// Returns after the events are queued — there's no completion callback,
-/// so callers should sleep briefly afterwards to let the target app
-/// process the paste before any follow-up (e.g. clipboard restore).
-#[cfg(target_os = "macos")]
-pub fn send_paste() -> Result<(), String> {
+pub(crate) fn send_paste() -> Result<(), String> {
     use ffi::*;
 
     let v_keycode = crate::keyboard_layout::paste_keycode_v();
@@ -164,16 +107,13 @@ pub fn send_paste() -> Result<(), String> {
         if source.is_null() {
             return Err("CGEventSourceCreate returned null".into());
         }
-        let _source_guard = scopeguard::guard(source, |s| CFRelease(s as *const c_void));
+        let _source_guard = scopeguard::guard(source, |s| CFRelease(s.cast()));
 
         let events = paste_events(v_keycode);
 
-        // Build the four events up front so CFRelease happens after all posts.
-        // Posting in a loop that interleaved create → post → release would
-        // work, but keeping the events alive for the full sequence matches
-        // the pattern CGEventPost's docs show and is easier to reason about.
+        // Prepare the whole sequence before posting so a creation failure
+        // cannot leave Command held down.
         let mut guards = Vec::with_capacity(events.len());
-        let mut created = Vec::with_capacity(events.len());
 
         for PasteEvent {
             key,
@@ -189,28 +129,22 @@ pub fn send_paste() -> Result<(), String> {
                     key, down
                 ));
             }
-            let guard = scopeguard::guard(event, |e| CFRelease(e as *const c_void));
+            let guard = scopeguard::guard(event, |e| CFRelease(e.cast()));
             if flags_changed {
                 CGEventSetType(event, K_CG_EVENT_FLAGS_CHANGED);
             }
-            // Set flags unconditionally: CGEventCreateKeyboardEvent seeds
-            // modifier-key events with its own flag bookkeeping, so the
-            // Cmd-up flagsChanged must be explicitly forced to 0.
             CGEventSetFlags(event, flags);
-            created.push(event);
             guards.push(guard);
         }
 
-        for event in created {
-            CGEventPost(K_CG_HID_EVENT_TAP, event);
+        for event in &guards {
+            CGEventPost(K_CG_HID_EVENT_TAP, **event);
         }
-
-        drop(guards);
         Ok(())
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::{ffi::*, paste_events};
 

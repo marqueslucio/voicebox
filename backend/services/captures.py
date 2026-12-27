@@ -1,11 +1,4 @@
-"""
-Captures service — persists raw audio alongside its STT transcript and,
-optionally, an LLM-refined version.
-
-A capture is a single voice input event (dictation, long-form recording, or
-uploaded file). Storage mirrors the generations flow: audio lives under
-``data/captures/<id>.wav`` and rows live in the ``captures`` table.
-"""
+"""Persist capture audio and transcripts in local storage."""
 
 import asyncio
 from contextlib import suppress
@@ -18,12 +11,12 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from .. import config
+from ..backends import get_stt_backend
 from ..database import Capture as DBCapture
 from ..models import CaptureResponse, RefinementFlagsModel
-from ..utils.audio import load_audio, save_audio, trim_trailing_silence
+from ..utils.audio import STT_SAMPLE_RATE, load_audio, resample, save_audio, trim_trailing_silence
 from .transcript_cleanup import collapse_repetitive_artifacts
-from .retention import audio_available, remove_unshared_audio
-from .transcribe import get_whisper_model
+from .retention import audio_available, available_audio_path, remove_unshared_audio
 
 logger = logging.getLogger(__name__)
 
@@ -58,16 +51,27 @@ def _to_response(row: DBCapture) -> CaptureResponse:
 def _prepare_audio(audio_bytes, raw_path, audio_path):
     try:
         raw_path.write_bytes(audio_bytes)
-        audio, sr = load_audio(str(raw_path), sample_rate=24000)
+        original, rate = load_audio(str(raw_path), None)
+        audio = resample(original, rate, 24000)
         trimmed = trim_trailing_silence(audio)
         is_wav = audio_bytes[:4] in (b"RIFF", b"RF64") and audio_bytes[8:12] == b"WAVE"
+        duration_ms = int(len(trimmed) / 24000 * 1000)
         if len(trimmed) != len(audio) or not is_wav or raw_path != audio_path:
-            save_audio(trimmed, str(audio_path), sr)
-        return int(len(trimmed) / sr * 1000)
+            save_audio(trimmed, str(audio_path), 24000)
+            # Inference here must see the stored PCM samples, including clipping.
+            return duration_ms, str(audio_path)
+        return duration_ms, resample(original, rate, STT_SAMPLE_RATE)
     finally:
         if raw_path != audio_path:
             with suppress(OSError):
                 raw_path.unlink(missing_ok=True)
+
+
+async def _transcribe(audio, language, stt_model):
+    backend = get_stt_backend()
+    model = stt_model or backend.model_size
+    text = await backend.transcribe(audio, language, model)
+    return model, collapse_repetitive_artifacts(text)
 
 
 async def create_capture(
@@ -97,25 +101,17 @@ async def create_capture(
     try:
         preparation = asyncio.create_task(asyncio.to_thread(_prepare_audio, audio_bytes, raw_path, audio_path))
         try:
-            duration_ms = await asyncio.shield(preparation)
+            duration_ms, audio = await asyncio.shield(preparation)
         except asyncio.CancelledError:
             with suppress(Exception):
                 await preparation
             raise
 
-        whisper = get_whisper_model()
-        resolved_stt = stt_model or whisper.model_size
-        transcript = await whisper.transcribe(str(audio_path), language, resolved_stt)
-        # Strip STT hallucination loops ("canste" × 100 when audio trails
-        # off) from the raw transcript itself, not just inside the LLM
-        # refine path — with auto-refine off the raw text is what gets
-        # pasted, and a deterministic collapse must not depend on the LLM
-        # being enabled.
-        transcript = collapse_repetitive_artifacts(transcript)
+        resolved_stt, transcript = await _transcribe(audio, language, stt_model)
 
         row = DBCapture(
             id=capture_id,
-            audio_path=config.to_storage_path(audio_path),
+            audio_path=str(audio_path.relative_to(config.get_data_dir())),
             source=source,
             language=language,
             duration_ms=duration_ms,
@@ -173,22 +169,16 @@ async def retranscribe_capture(
     if not row:
         return None
 
-    if not audio_available(row.audio_path):
-        raise FileNotFoundError(f"Audio for capture {capture_id} is missing")
-    resolved = config.resolve_storage_path(row.audio_path)
-    if not resolved or not resolved.exists():
+    resolved = available_audio_path(row.audio_path)
+    if resolved is None:
         raise FileNotFoundError(f"Audio for capture {capture_id} is missing")
 
-    whisper = get_whisper_model()
-    resolved_stt = stt_model or whisper.model_size
-    transcript = await whisper.transcribe(str(resolved), language, resolved_stt)
-    # Same deterministic loop-strip as create_capture — see comment there.
-    transcript = collapse_repetitive_artifacts(transcript)
+    resolved_stt, transcript = await _transcribe(str(resolved), language, stt_model)
 
     row.transcript_raw = transcript
     row.stt_model = resolved_stt
     row.language = language
-    # Refined text is stale after a fresh STT pass — force a re-refine.
+    # Old refinement metadata belongs to the previous transcript.
     row.transcript_refined = None
     row.llm_model = None
     row.refinement_flags = None

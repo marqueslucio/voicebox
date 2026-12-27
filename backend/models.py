@@ -12,11 +12,7 @@ from .utils.capture_chords import (
 )
 
 
-class TranscriptionRequest(BaseModel):
-    """Request model for audio transcription."""
-
-    language: Optional[str] = None
-    model: Optional[str] = Field(None, pattern="^(base|small|medium|large|turbo|parakeet-v3)$")
+STT_MODEL_PATTERN = "^(base|small|medium|large|turbo|parakeet-v3|cohere-nano)$"
 
 
 class TranscriptionResponse(BaseModel):
@@ -27,7 +23,7 @@ class TranscriptionResponse(BaseModel):
 
 
 class RefinementFlagsModel(BaseModel):
-    """Boolean toggles that drive the refinement prompt builder."""
+    """Refinement flags stored with older captures."""
 
     smart_cleanup: bool = True
     self_correction: bool = True
@@ -62,15 +58,7 @@ class CaptureListResponse(BaseModel):
 
 
 class CaptureCreateResponse(CaptureResponse):
-    """
-    Response model for ``POST /captures``.
-
-    Adds ``auto_refine`` and ``allow_auto_paste`` — the server-side settings
-    captured at the moment the capture was created. The client reads these to
-    decide whether to chain a refinement request and whether to fire the
-    synthetic-paste pipeline, so it doesn't need a synced local copy of the
-    capture_settings table across sibling Tauri webviews.
-    """
+    """Capture with the paste setting sampled at request time."""
 
     auto_refine: bool
     allow_auto_paste: bool
@@ -79,14 +67,14 @@ class CaptureCreateResponse(CaptureResponse):
 class CaptureRetranscribeRequest(BaseModel):
     """Request to re-run STT on a capture's audio with a different model."""
 
-    model: Optional[str] = Field(None, pattern="^(base|small|medium|large|turbo|parakeet-v3)$")
+    model: Optional[str] = Field(None, pattern=STT_MODEL_PATTERN)
     language: Optional[str] = None
 
 
 class CaptureSettingsResponse(BaseModel):
-    """Server-persisted defaults for the capture / refine flow."""
+    """Server-persisted defaults for the capture settings."""
 
-    stt_model: str = Field(default="turbo", pattern="^(base|small|medium|large|turbo|parakeet-v3)$")
+    stt_model: str = Field(default="turbo", pattern=STT_MODEL_PATTERN)
     language: str = Field(default="auto")
     auto_refine: bool = True
     llm_model: str = Field(default="0.6B", pattern="^(0\\.6B|1\\.7B|4B)$")
@@ -112,7 +100,7 @@ class CaptureSettingsResponse(BaseModel):
 class CaptureSettingsUpdate(BaseModel):
     """Partial update for capture settings — every field is optional."""
 
-    stt_model: Optional[str] = Field(default=None, pattern="^(base|small|medium|large|turbo|parakeet-v3)$")
+    stt_model: Optional[str] = Field(default=None, pattern=STT_MODEL_PATTERN)
     language: Optional[str] = None
     auto_refine: Optional[bool] = None
     llm_model: Optional[str] = Field(default=None, pattern="^(0\\.6B|1\\.7B|4B)$")

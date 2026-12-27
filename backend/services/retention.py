@@ -22,13 +22,10 @@ def _capture_name(stored_path: str) -> str | None:
         return None
     path = Path(stored_path)
     root = config.get_data_dir() / "captures"
-    if path.is_absolute():
-        if path.parent != root:
-            raise ValueError("Capture audio is outside capture storage")
-    else:
+    if not path.is_absolute():
         if path.parts and path.parts[0] == "data":
             path = Path(*path.parts[1:])
-        path = config.get_data_dir() / path
+        path = root.parent / path
     if path.parent != root or path.name in ("", ".", ".."):
         raise ValueError("Capture audio is outside capture storage")
     return path.name
@@ -49,34 +46,24 @@ def _file_size(directory_fd: int, name: str) -> int | None:
     return info.st_size
 
 
-def audio_available(stored_path: str) -> bool:
+def available_audio_path(stored_path: str) -> Path | None:
     try:
         name = _capture_name(stored_path)
         if name is None:
-            return False
+            return None
         fd = _open_capture_dir()
         try:
-            return _file_size(fd, name) is not None
+            if _file_size(fd, name) is not None:
+                return config.get_data_dir() / "captures" / name
         finally:
             os.close(fd)
     except (OSError, ValueError):
-        return False
+        pass
+    return None
 
 
-def remove_audio(stored_path: str) -> None:
-    """Remove a capture's own audio without following a directory or file symlink."""
-    name = _capture_name(stored_path)
-    if name is None:
-        return
-    try:
-        fd = _open_capture_dir()
-    except FileNotFoundError:
-        return
-    try:
-        if _file_size(fd, name) is not None:
-            os.unlink(name, dir_fd=fd)
-    finally:
-        os.close(fd)
+def audio_available(stored_path: str) -> bool:
+    return available_audio_path(stored_path) is not None
 
 
 def remove_unshared_audio(row, db):
@@ -92,8 +79,17 @@ def remove_unshared_audio(row, db):
         Capture.id != row.id,
         Capture.audio_path.in_(paths),
     ).first()
-    if shared is None:
-        remove_audio(row.audio_path)
+    if shared is not None:
+        return
+    try:
+        fd = _open_capture_dir()
+    except FileNotFoundError:
+        return
+    try:
+        if _file_size(fd, name) is not None:
+            os.unlink(name, dir_fd=fd)
+    finally:
+        os.close(fd)
 
 
 def sweep(db, *, now: datetime | None = None, dry_run: bool = False) -> dict[str, int]:

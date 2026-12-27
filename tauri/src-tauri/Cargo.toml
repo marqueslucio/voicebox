@@ -1,6 +1,6 @@
 [package]
 name = "voicebox"
-version = "0.6.1"
+version = "0.6.2"
 description = "Local dictation for macOS"
 authors = ["you"]
 license = ""
@@ -16,15 +16,14 @@ tauri-build = { version = "2.0", features = [] }
 tauri = { version = "2.0", features = ["macos-private-api", "tray-icon"] }
 tauri-plugin-shell = "2.0"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
 tokio = { version = "1", features = ["sync", "time", "rt"] }
 scopeguard = "1.2.0"
-
-[target.'cfg(target_os = "macos")'.dependencies]
 objc = "0.2"
 core-foundation-sys = "0.8"
-
 keytap = "0.4"
+
+[dev-dependencies]
+tauri = { version = "2.0", features = ["test"] }
 
 [features]
 dev-isolation = []

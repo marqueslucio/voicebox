@@ -25,7 +25,6 @@
     "permissions": {
       "accessibility": {
         "title": "授予「辅助功能」权限以启用自动粘贴",
-        "body": "Voicebox 需要在 <path>系统设置 → 隐私与安全性 → 辅助功能</path> 中获得权限,才能将转录粘贴到其他应用。即使没有此权限,听写仍会保存到「捕获」标签页。",
         "openSettings": "打开设置",
         "recheck": "我已启用",
         "rechecking": "检查中…",
@@ -33,7 +32,6 @@
       },
       "inputMonitoring": {
         "title": "授予「输入监控」权限以启用全局快捷键",
-        "body": "Voicebox 需要在 <path>系统设置 → 隐私与安全性 → 输入监控</path> 中获得权限,才能检测您的听写组合键。开关已开启,但在您允许之前 macOS 会拦截按键事件。",
         "openSettings": "打开设置",
         "recheck": "我已启用",
         "rechecking": "检查中…",

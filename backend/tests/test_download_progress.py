@@ -62,3 +62,79 @@ async def test_thread_error_delivery():
     event = json.loads((await anext(stream))[6:])
     assert event['status'] == 'error' and event['error'] == 'failed'
     await stream.aclose()
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_cancel_during_tracker_entry_cannot_republish_progress(monkeypatch, retry):
+    import asyncio
+    from contextlib import contextmanager
+
+    from backend.backends import base
+    from backend.routes import tasks as task_routes
+    from backend.utils.progress import ProgressManager
+    from backend.utils.tasks import TaskManager
+
+    manager, progress = TaskManager(), ProgressManager()
+    name = "whisper-base"
+    original = manager.start_download(name)
+    progress.update_progress(name, 0, 100, "original")
+    replacement = None
+
+    @contextmanager
+    def tracker(_):
+        nonlocal replacement
+        manager.cancel_download(name)
+        progress.reset(name)
+        if retry:
+            replacement = manager.start_download(name)
+            progress.update_progress(name, 0, 100, "retry")
+        yield
+
+    for module in (base, task_routes):
+        monkeypatch.setattr(module, "get_task_manager", lambda: manager)
+        monkeypatch.setattr(module, "get_progress_manager", lambda: progress)
+    monkeypatch.setattr(base.HFProgressTracker, "patch_download", tracker)
+
+    with pytest.raises(base.DownloadCancelled), base.model_load_progress(name, False, download_task=original):
+        pytest.fail("Cancelled downloader reached the engine")
+    downloads = asyncio.run(task_routes.get_active_tasks()).downloads
+    if retry:
+        assert manager.get_pending_downloads() == [replacement]
+        assert [download.filename for download in downloads] == ["retry"]
+    else:
+        assert progress.get_progress(name) is None
+        assert downloads == []
+
+
+@pytest.mark.asyncio
+async def test_successful_cached_load_clears_previous_download_error(monkeypatch):
+    from backend import backends
+    from backend.backends import base
+    from backend.routes import models, tasks
+    from backend.utils.progress import ProgressManager
+    from backend.utils.tasks import TaskManager
+
+    manager, progress = TaskManager(), ProgressManager()
+    name = "whisper-base"
+    for module in (base, models, tasks):
+        monkeypatch.setattr(module, "get_task_manager", lambda: manager)
+        monkeypatch.setattr(module, "get_progress_manager", lambda: progress)
+    monkeypatch.setattr(backends, "check_model_cached", lambda config: True)
+    monkeypatch.setattr(backends, "check_model_loaded", lambda config: config.model_name == name)
+
+    previous = manager.start_download(name)
+    assert manager.finish_download(previous, progress, error="transient load failure")
+    assert (await tasks.get_active_tasks()).downloads[0].status == "error"
+
+    with base.model_load_progress(name, True):
+        assert manager.get_pending_downloads()[0] is not previous
+        [download] = (await tasks.get_active_tasks()).downloads
+        assert download.status == "downloading" and download.error is None
+    assert (await tasks.get_active_tasks()).downloads == []
+    status = next(entry for entry in (await models.get_model_status()).models if entry.model_name == name)
+    assert status.loaded and status.error is None
+    assert progress.get_progress(name)["status"] == "complete"
+    assert "error" not in progress.get_progress(name)
+
+    with base.model_load_progress(name, True):
+        assert manager.get_pending_downloads() == []

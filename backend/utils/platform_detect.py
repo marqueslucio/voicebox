@@ -1,17 +1,10 @@
-"""Detect the local Apple Silicon MLX backend."""
+"""Detect an available Apple Silicon MLX installation without importing it."""
 
 import platform
-
-
-def is_apple_silicon() -> bool:
-    return platform.system() == "Darwin" and platform.machine() == "arm64"
+from importlib.util import find_spec
 
 
 def get_backend_type() -> str:
-    if is_apple_silicon():
-        try:
-            import mlx.core  # noqa: F401
-            return "mlx"
-        except (ImportError, OSError, RuntimeError):
-            pass
+    if platform.system() == "Darwin" and platform.machine() == "arm64" and find_spec("mlx"):
+        return "mlx"
     return "unavailable"

@@ -47,7 +47,7 @@ async def get_active_tasks():
             model_name=model_name,
             status=task.status if task else progress.get("status", "downloading"),
             started_at=started_at,
-            error=(task.error if task else None) or progress.get("error"),
+            error=task.error if task else progress.get("error"),
             progress=progress.get("progress"), current=progress.get("current"),
             total=progress.get("total"), filename=progress.get("filename"),
         ))

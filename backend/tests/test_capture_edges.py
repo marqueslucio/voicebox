@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from backend import config
 from backend.database import get_db
 from backend.routes import captures as routes
-from backend.services import captures, transcribe
+from backend.services import captures
 
 
 @pytest.fixture
@@ -28,7 +28,7 @@ def environment(tmp_path, monkeypatch):
     monkeypatch.setattr("backend.services.settings.get_capture_settings", lambda db: saved)
     async def recognize(*args):
         return "transcript"
-    monkeypatch.setattr(captures, "get_whisper_model", lambda: SimpleNamespace(model_size="base", transcribe=recognize))
+    monkeypatch.setattr(captures, "get_stt_backend", lambda: SimpleNamespace(model_size="base", transcribe=recognize))
     return tmp_path, db, TestClient(app)
 
 
@@ -68,7 +68,7 @@ def test_auto_retranscribe_clears_language(environment):
     folder.mkdir()
     path = folder / "capture.wav"
     path.write_bytes(b"audio")
-    row = capture_row(config.to_storage_path(path))
+    row = capture_row(str(path.relative_to(directory)))
     db.query.return_value.filter.return_value.first.return_value = row
     response = client.post("/captures/capture/retranscribe", json={"language": "auto"})
     assert response.status_code == 200
@@ -88,7 +88,39 @@ def test_get_and_retranscribe_refuse_symlink(environment):
     assert client.post("/captures/capture/retranscribe", json={}).status_code == 410
 
 
-def test_storage_path_prefers_active_data_directory(tmp_path, monkeypatch):
+def test_absolute_legacy_audio_uses_validated_capture_path(tmp_path, monkeypatch):
+    from backend.services.retention import available_audio_path
+
     data_dir = tmp_path / "data" / "voicebox"
     monkeypatch.setattr(config, "_data_dir", data_dir)
-    assert config.to_storage_path(data_dir / "captures" / "one.wav") == "captures/one.wav"
+    path = data_dir / "captures" / "one.wav"
+    path.parent.mkdir(parents=True)
+    path.touch()
+    wrong = data_dir / "voicebox" / "captures" / "one.wav"
+    wrong.parent.mkdir(parents=True)
+    wrong.touch()
+    assert available_audio_path(str(path)) == path
+
+
+def test_inference_uses_original_wav_or_written_pcm_samples(tmp_path, monkeypatch):
+    from backend.utils.audio import load_audio
+
+    input_wav = tmp_path / "original.wav"
+    stored = tmp_path / "capture.wav"
+    samples = np.linspace(-1.25, 1.25, 4800, dtype=np.float32)
+    sf.write(input_wav, samples, 48000, subtype="FLOAT")
+    original, _ = load_audio(str(input_wav), 16000)
+    audio_bytes = input_wav.read_bytes()
+
+    monkeypatch.setattr(captures, "trim_trailing_silence", lambda audio: audio)
+    duration, audio = captures._prepare_audio(audio_bytes, stored, stored)
+    assert duration == 100
+    assert stored.read_bytes() == audio_bytes
+    np.testing.assert_array_equal(audio, original)
+
+    monkeypatch.setattr(captures, "trim_trailing_silence", lambda audio: audio[:-500])
+    duration, path = captures._prepare_audio(audio_bytes, stored, stored)
+    written, rate = sf.read(stored)
+    assert duration == int(len(written) / rate * 1000)
+    assert path == str(stored)
+    assert sf.info(stored).subtype == "PCM_16" and np.max(np.abs(written)) <= 1
